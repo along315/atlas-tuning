@@ -274,3 +274,44 @@ def test_concurrent_training_acceptance(
     records = list(session.scalars(select(Run).where(Run.request_id == job["request_id"])))
     assert len(records) == 1 and records[0].artifact and records[0].status == "succeeded"
     assert len(records[0].metrics) == job["epochs"] and records[0].attempt == 1
+
+
+def test_production_blocks_historical_synthetic_model(
+    client: TestClient, seeded: dict, monkeypatch: pytest.MonkeyPatch, session: Session,
+) -> None:
+    """以已登录客户端、工作台快照、环境替身及会话验证生产隔离和基线恢复，返回空，失败抛 AssertionError。"""
+    dpo, sft = seeded["runs"]
+    dataset_id = dpo["dataset_id"]
+    release = {"run_id": dpo["id"], "revision": 0}
+    assert client.post("/api/deployments", json=release).status_code == 200
+    monkeypatch.setenv("ATLAS_ENV", "production")
+    monkeypatch.setenv("ATLAS_TUNING_REQUIRE_P03", "0")
+    token = secrets.token_urlsafe(40)
+    monkeypatch.setenv("ATLAS_SERVICES_JSON", json.dumps([
+        {"name": "atlas-gateway", "shop_id": "shop-a", "token": token}]))
+    headers = {"Authorization": "Bearer " + token}
+    assert client.get("/api/overview").json()["demo_enabled"] is False
+    assert client.post("/api/datasets", json={"source": "synthetic", "name": "演练"}).status_code == 403
+    for endpoint in ("recipe", "bundle"):
+        assert client.get(f"/api/datasets/{dataset_id}/{endpoint}").status_code == 409
+    job = {"dataset_id": dataset_id, "stage": "dpo", "epochs": 1, "parent_id": sft["id"],
+           "request_id": "synthetic-child"}
+    assert client.post("/api/runs", json=job).status_code == 409
+    assert client.post(f"/api/runs/{dpo['id']}/evaluate", json={}).status_code == 409
+    assert client.get("/api/deployment", headers=headers).status_code == 409
+    sample = {"question": "怎么签收", "fact": "现场签收。"}
+    assert client.post("/api/compare", json={**sample, "run_id": dpo["id"]}).status_code == 409
+    assert client.post("/api/preview", json={**sample, "channel": "text", "run_id": sft["id"]}).status_code == 409
+    assert client.post("/api/preview", headers=headers, json={**sample, "channel": "voice"}).status_code == 409
+    payload = json.dumps({"问题": sample["question"], "已审事实": [sample["fact"]]})
+    gateway = {"model": "atlas-style", "messages": [{"role": "user", "content": payload}]}
+    assert client.post("/api/v1/chat/completions", headers=headers, json=gateway).status_code == 409
+    # 旧指针失效后仍可显式切回基线，不能用回退操作或前向发布重新启用旧产物。
+    recovered = client.post("/api/deployments", json={"run_id": "base", "revision": 1}).raise_for_status()
+    assert recovered.json()["run_id"] == "base"
+    assert client.post("/api/deployments/rollback", json={"revision": 2}).status_code == 409
+    assert client.post("/api/deployments", json={**release, "revision": 2}).status_code == 409
+    assert client.get("/api/deployment", headers=headers).json()["run_id"] == "base"
+    assert client.post("/api/v1/chat/completions", headers=headers, json=gateway).status_code == 200
+    assert session.scalar(select(func.count()).select_from(Run)) == 2
+    assert session.scalar(select(func.count()).select_from(Deployment)) == 3

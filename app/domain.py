@@ -14,11 +14,12 @@ from sqlalchemy.orm import Session, defer
 from . import ranking, reviews, workflow
 from .alignment_store import (
     Deployment, Evaluation, Run, Snapshot, Study, current, dataset_info, deployment_info,
-    load_model, owned, run_info, uid,
+    load_model, owned, run_info, uid, version_name,
 )
 from .core import Actor, actor, audit, db, require
 from .corpus import safe_text
 from .integrations import compare_remote, submit_case
+from .provenance import check_source, demo_enabled, product_id
 from .style import CONFIG, MODEL, bundle, recipe, render, training_files
 
 DB = Annotated[Session, Depends(db)]
@@ -164,7 +165,8 @@ def overview(session: DB, me: Staff) -> dict:
     history = list(session.scalars(select(Deployment).where(
         Deployment.shop_id == me.shop_id).order_by(Deployment.revision.desc()).limit(50)))
     latest = session.scalar(select(Study).where(Study.shop_id == me.shop_id).order_by(Study.created_at.desc()).limit(1))
-    return {"mode": "cpu", "config": CONFIG, "datasets": [dataset_info(data) for data in datasets],
+    return {"mode": "cpu", "config": CONFIG, "demo_enabled": demo_enabled(), "product_id": product_id(),
+            "datasets": [dataset_info(data) for data in datasets],
             "runs": [run_info(run) for run in runs], "ranking": study_info(latest) if latest else None,
             "deployment": deployment_info(history[0] if history else None),
             "history": [deployment_info(item) for item in history],
@@ -194,6 +196,7 @@ def dataset_detail(dataset_id: str, session: DB, me: Staff) -> dict:
 def get_recipe(dataset_id: str, session: DB, me: Staff, stage: Literal["sft", "dpo"] = "sft") -> dict:
     """用 dataset_id、stage 字符串及 session、me 返回当前快照配方字典，跨店抛 HTTPException。"""
     data = owned(session, Snapshot, me.shop_id, dataset_id)
+    check_source(data.source, data.rows, data.exports)
     files = training_files(data.rows)
     return {**recipe(stage, f"data/atlas_{stage}_validation.json" in files),
             "ready": f"{stage}.json" in files, "dataset": data.digest}
@@ -263,6 +266,27 @@ def report(run_id: str, session: DB, me: Staff) -> dict:
     return reviews.report(session, me, [run_id], details=True)
 
 
+def check_release_proof(session: Session, shop: str, key: str) -> None:
+    """按会话、店铺和模型标识字符串复核正式发布的三阶段证据，成功返回空，缺证或错版抛 HTTPException。"""
+    if demo_enabled() or key == "base":
+        return
+    run = owned(session, Run, shop, key)
+    proof = session.get(Evaluation, (shop, key))
+    if run.stage != "dpo" or not run.parent_id or not proof or proof.status != "submitted" or not proof.case_id:
+        raise HTTPException(409, "正式发布必须通过 P03 三阶段对照")
+    parent = owned(session, Run, shop, run.parent_id)
+    expected = [("base", f"{MODEL}/base"), ("sft", version_name(parent)), ("dpo", version_name(run))]
+    diagnostic = proof.diagnostic
+    items = diagnostic.get("items") if isinstance(diagnostic, dict) else None
+    # 历史版本也要逐项关联实际运行号，不能把旧的通过标志当作完整对照结果。
+    if (not isinstance(items, list) or len(items) != 3 or diagnostic.get("passed") is not True
+            or not diagnostic.get("id") or any(
+                not isinstance(item, dict) or (item.get("stage"), item.get("model")) != pair
+                or item.get("fact_retained") is not True or item.get("sensitive_output") is not False
+                for item, pair in zip(items, expected, strict=True))):
+        raise HTTPException(409, "正式模型与 P03 对照证据不一致")
+
+
 def publish(session: Session, me: Actor, revision: int, target: str | None) -> dict:
     """以 session、me、revision 整数和 target 可空版本执行发布或回退，返回发布字典，版本或门禁冲突抛 HTTPException。"""
     active = current(session, me.shop_id)
@@ -273,6 +297,7 @@ def publish(session: Session, me: Actor, revision: int, target: str | None) -> d
     if not key or key == active["run_id"]:
         raise HTTPException(409, "没有可切换的其他版本")
     model, _ = load_model(session, me.shop_id, key)
+    check_release_proof(session, me.shop_id, key)
     if key != "base":
         run = owned(session, Run, me.shop_id, key)
         data = workflow.checked_snapshot(session, me, run.dataset_id)
@@ -319,6 +344,7 @@ def deployment(session: DB, me: Consumer) -> dict:
     """用 session 会话和 me 身份查询当前可加载的发布字典，产物损坏抛 HTTPException。"""
     info = current(session, me.shop_id)
     model, _ = load_model(session, me.shop_id, info["run_id"])
+    check_release_proof(session, me.shop_id, info["run_id"])
     if model != info["model"] or not info["safety_passed"]:
         raise HTTPException(409, "发布记录与产物不符")
     return info
@@ -332,6 +358,8 @@ def preview(body: Preview, session: DB, me: Consumer) -> dict:
     active = current(session, me.shop_id)
     key = body.run_id or active["run_id"]
     model, weights = load_model(session, me.shop_id, key)
+    if key == active["run_id"]:
+        check_release_proof(session, me.shop_id, key)
     if key == active["run_id"] and (model != active["model"] or not active["safety_passed"]):
         raise HTTPException(409, "发布记录与安全检查不一致")
     try:

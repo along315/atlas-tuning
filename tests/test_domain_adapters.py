@@ -241,3 +241,96 @@ def test_tei_fail_closed(client: TestClient, monkeypatch: pytest.MonkeyPatch, se
     with pytest.raises(HTTPException):
         ranking.tei_scores("说明书", ["指南", "资料"])
     assert session.scalar(select(func.count()).select_from(Study)) == 0
+
+
+def test_production_custom_sku_and_provenance(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, session: Session,
+) -> None:
+    """以登录客户端、环境替身和数据库会话验证正式商品完整训练链与错版阻断，返回空，失败抛 AssertionError。"""
+    from app.alignment_store import Run
+
+    sku = "NORTH:PACK-02"
+    share, preferences = export_pair()
+    for row in share + preferences:
+        row["product_id"] = sku
+    # 每个偏好反例采用不同事实，避免同一拒答被去重规则合并为单个不可再拆分的会话组。
+    for pair, example in zip(preferences, synthetic("shop-a")[:len(preferences)], strict=True):
+        pair.update(annotation="human", annotator="reviewer", rejected="请查阅资料，" + example["fact"])
+    monkeypatch.setenv("ATLAS_ENV", "production")
+    monkeypatch.setenv("ATLAS_TUNING_PRODUCT_ID", sku)
+    manifests = {}
+    environment = "test"
+    diagnostic_calls = []
+
+    def peer(service: str, me: Actor, method: str, path: str, **kwargs: object) -> httpx.Response:
+        """用服务名、店铺身份、方法、路径和命名参数模拟 P02、P03 返回 HTTP 响应，契约错误抛 AssertionError。"""
+        assert me.shop_id == "shop-a"
+        if service == "atlas-conversations":
+            assert method == "GET"
+            if path == "/api/exports":
+                return httpx.Response(200, json={"items": list(manifests.values())})
+            kind = path.split("/")[-1]
+            assert kind in {"sharegpt", "dpo"} and kwargs["params"]["product_id"] == sku
+            rows = share if kind == "sharegpt" else preferences
+            result = httpx.Response(200, json=rows, headers={
+                "X-Export-Id": "source-" + kind, "X-Atlas-Environment": environment})
+            manifests[kind] = {"format": kind, "id": "source-" + kind, "count": len(rows), "affected": 0,
+                               "digest": sha256(result.content).hexdigest()}
+            return result
+        assert service == "atlas-evals" and method == "POST"
+        payload = kwargs["json"]
+        diagnostic_calls.append(path)
+        if path == "/api/cases":
+            assert payload["product_id"] == sku
+            return httpx.Response(200, json={"id": "custom-case"})
+        assert path == "/api/models/compare"
+        items = client.post("/api/compare", json=payload).raise_for_status().json()["items"]
+        records = [{**item, "answer": unicodedata.normalize("NFKC", item["answer"]),
+                    "fact_retained": True, "sensitive_output": False} for item in items]
+        normalized = {key: unicodedata.normalize("NFKC", value) for key, value in payload.items()}
+        return httpx.Response(200, json={**normalized, "id": "custom-proof", "mode": "fact-retention",
+                                         "items": records})
+
+    monkeypatch.setattr(integrations, "peer", peer)
+    create = {"name": "北地正式导出", "source": "p02"}
+    for environment in ("", "development", "test"):
+        assert client.post("/api/datasets", json=create).status_code == 409
+    environment = "production"
+    preferences[0]["annotation"] = "demo"
+    assert client.post("/api/datasets", json=create).status_code == 409
+    preferences[0]["annotation"] = "human"
+    share[0]["source_version"] = "demo-v1"
+    assert client.post("/api/datasets", json=create).status_code == 409
+    share[0]["source_version"] = "2"
+    assert session.scalar(select(func.count()).select_from(Snapshot)) == 0
+    snapshot = client.post("/api/datasets", json=create).raise_for_status().json()
+    assert all(item["product_id"] == sku for item in snapshot["exports"].values())
+    assert client.get("/api/overview").json()["product_id"] == sku
+    job = {"dataset_id": snapshot["id"], "epochs": 1, "request_id": "prod-sft", "stage": "sft"}
+    parent = client.post("/api/runs", json=job).raise_for_status().json()
+    child = client.post("/api/runs", json={**job, "stage": "dpo", "request_id": "prod-align",
+                                         "parent_id": parent["id"]}).raise_for_status().json()
+    release = {"revision": 0, "run_id": child["id"]}
+    assert client.post("/api/deployments", json=release).status_code == 409
+    response = client.post(f"/api/runs/{child['id']}/evaluate", json={})
+    assert response.status_code == 200, (response.text, snapshot["validation"], snapshot["groups"])
+    evaluation = response.json()
+    assert evaluation["diagnostic"]["passed"] and diagnostic_calls == ["/api/cases", "/api/models/compare"]
+    assert client.post("/api/deployments", json=release).status_code == 200
+    assert client.get("/api/deployment").json()["run_id"] == child["id"]
+    # 环境误切商品、父版本错绑和证据丢失都必须在在线读取时立即生效。
+    monkeypatch.setenv("ATLAS_TUNING_PRODUCT_ID", "ANOTHER-SKU")
+    assert client.get("/api/deployment").status_code == 409
+    monkeypatch.setenv("ATLAS_TUNING_PRODUCT_ID", sku)
+    sft = session.get(Run, parent["id"])
+    sft.dataset_id = "other-snapshot"
+    session.commit()
+    assert client.get("/api/deployment").status_code == 409
+    sft.dataset_id = snapshot["id"]
+    session.commit()
+    assert client.get("/api/deployment").status_code == 200
+    proof = session.get(Evaluation, ("shop-a", child["id"]))
+    proof.diagnostic = {"passed": True}
+    session.commit()
+    assert client.get("/api/deployment").status_code == 409
+    assert client.post("/api/deployments/rollback", json={"revision": 1}).json()["run_id"] == "base"

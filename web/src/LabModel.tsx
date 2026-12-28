@@ -21,6 +21,7 @@ export type Ranking = {
   documents: Record<string, string>, details: { question: string, expected: string[], before: string[], after: string[], recalled: string[], baseline_ms: number, reranked_ms: number, scores: number[], similarities: number[] }[]
 }
 export type Overview = {
+  demo_enabled: boolean, product_id: string,
   datasets: Dataset[], runs: Run[], deployment: Deployment, history: Deployment[], ranking: Ranking | null, ratings: Rating[], mode: string,
   config: { model: string, rank: number, alpha: number, learning_rate: number, quantization_bit: number, estimated_vram_gib: number,
     cloud: { model: string, rank: number, learning_rate: number, available: boolean, reason: string },

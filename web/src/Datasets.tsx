@@ -94,14 +94,14 @@ export function Datasets(props: Tools) {
   for (const [key, amount] of Object.entries(dataset?.reasons ?? {})) reasons.push(<span className="tag" key={key}>{key} · {amount}</span>)
   return <>
     {train && <form className="panel import-form" onSubmit={create}>
-      <label className="field">样本来源<select name="source"><option value="synthetic">本店合成对话</option><option value="p02">对话数据工坊 · 已批准版本</option></select></label>
+      <label className="field">样本来源<select name="source">{data.demo_enabled && <option value="synthetic">本店合成对话</option>}<option value="p02">对话数据工坊 · 已批准版本 · {data.product_id}</option></select></label>
       <label className="field">快照名称<input name="name" placeholder="输入可辨识的数据集名称" required maxLength={80} /></label>
       <button className="primary" disabled={busy}><Database />{busy ? '正在创建…' : '创建快照'}</button>
     </form>}
     {dataset ? <>
       <div className="between"><div className="actions"><select aria-label="选择数据集" value={dataset.id} onChange={choose}>{dataOptions(data.datasets)}</select>
         <small>{dataset.source === 'synthetic' ? '合成数据' : '已批准导出'} · {when(dataset.created_at)}</small></div>
-        {train && <button onClick={start}>用于训练<ArrowRight /></button>}</div>
+        {train && (data.demo_enabled || dataset.source === 'p02') && <button onClick={start}>用于训练<ArrowRight /></button>}</div>
       <div className="stats">
         <div className="stat"><Database /><span>有效样本</span><strong>{dataset.total}</strong><small>共 {dataset.groups} 个拆分组</small></div>
         <div className="stat"><Files /><span>多轮样本</span><strong>{dataset.sft}</strong><small>含验证与盲测分区</small></div>

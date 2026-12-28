@@ -66,18 +66,20 @@ export function Releases(props: Tools) {
   const [target, setTarget] = useState('')
   const [action, setAction] = useState('')
   const deployed = useRead<Deployment>('/api/deployment', version)
-  const active = deployed.data
+  // 历史版本被隔离后读取在线模型会失败，用独立工作台中的修订号仅允许审核员恢复基础模型。
+  const recovery = Boolean(deployed.error && !deployed.data && data.deployment.run_id !== 'base')
+  const active = recovery ? { ...data.deployment, safety_passed: false, previous_id: null } : deployed.data
   const eligible: Run[] = []
   const options: Run[] = []
   const dpo: Run[] = []
   for (const run of data.runs) {
     if (run.status !== 'succeeded' || !run.safety_passed) continue
     eligible.push(run)
-    if (run.id !== active?.run_id) options.push(run)
+    if (!recovery && run.id !== active?.run_id && (data.demo_enabled || run.stage === 'dpo')) options.push(run)
     if (run.stage === 'dpo') dpo.push(run)
   }
   const preferred = findItem(dpo, runId) ?? dpo[0]
-  const chosen = target || findItem(options, runId)?.id || options[0]?.id || (active?.run_id !== 'base' ? 'base' : '')
+  const chosen = recovery ? 'base' : target || findItem(options, runId)?.id || options[0]?.id || (active?.run_id !== 'base' ? 'base' : '')
   const destination = action === 'rollback' ? active?.previous_id : chosen
   /** 选择待发布产物。参数 event 为下拉框变更事件，无返回值，不抛异常。 */
   function choose(event: ChangeEvent<HTMLSelectElement>) { setTarget(event.target.value); setAction('') }

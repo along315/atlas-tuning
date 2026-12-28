@@ -13,6 +13,7 @@ from .alignment_store import (
 from .core import Actor, audit
 from .corpus import fingerprint, partition, synthetic
 from .integrations import approved_rows, verify_exports
+from .provenance import check_source, demo_enabled
 from .style import fit, observations
 
 
@@ -21,7 +22,10 @@ LEASE_SECONDS = 180
 
 def persist_snapshot(session: Session, me: Actor, source: str, name: str) -> Snapshot:
     """按 session 会话、me 身份、source 来源和 name 名称插入快照并返回对象，导出失效或并发冲突抛 HTTPException。"""
+    if source == "synthetic" and not demo_enabled():
+        raise HTTPException(403, "正式环境不允许创建合成快照")
     incoming, exports = (synthetic(me.shop_id), {}) if source == "synthetic" else approved_rows(me)
+    check_source(source, incoming, exports)
     verify_exports(me, exports)
     book = session.get(SplitBook, me.shop_id)
     rows, stats, registry = partition(incoming, book.assignments if book else {})
@@ -49,6 +53,7 @@ def persist_snapshot(session: Session, me: Actor, source: str, name: str) -> Sna
 def checked_snapshot(session: Session, me: Actor, dataset_id: str) -> Snapshot:
     """根据 session 会话、me 身份和 dataset_id 字符串复核快照，返回可用对象；缺失、撤回或损坏抛 HTTPException。"""
     data = owned(session, Snapshot, me.shop_id, dataset_id)
+    check_source(data.source, data.rows, data.exports)
     if fingerprint(data.rows) != data.digest or (data.source == "p02" and set(data.exports) != {"sharegpt", "dpo"}):
         raise HTTPException(409, "训练快照完整性校验失败，请重新导入")
     verify_exports(me, data.exports)
@@ -64,7 +69,7 @@ def parent_weights(session: Session, shop: str, dataset: Snapshot, stage: str, p
     if not parent_id:
         raise HTTPException(422, "DPO 需要一个已完成的 SFT 父版本")
     parent = owned(session, Run, shop, parent_id)
-    if parent.stage != "sft" or parent.dataset_id != dataset.id or parent.digest != dataset.digest:
+    if parent.stage != "sft" or parent.parent_id is not None or parent.dataset_id != dataset.id or parent.digest != dataset.digest:
         raise HTTPException(409, "DPO 父版本必须使用相同数据快照且阶段为 SFT")
     return load_model(session, shop, parent_id)[1]
 

@@ -2,7 +2,7 @@
 
 | 验收项 | 结果及可复验入口 |
 |---|---|
-| 隔离业务回归 | Python 3.12 的 `python -m pytest -q` 通过 104 项，3 项按环境开关跳过。跳过项未计入通过数 |
+| 隔离业务回归 | Python 3.12 的 `python -m pytest -q` 通过 106 项，3 项按环境开关跳过。跳过项未计入通过数 |
 | 前端 | Node.js 22 的 `npm run build` 已完成 TypeScript 检查与 Vite 构建 |
 | 数据库 | 在独立 PostgreSQL 17 + pgvector 空库执行 [ddl.sql](../versions/f-261228-atlas-tuning/ddl.sql)，关闭自动建表，再运行 `python -m app.schema_check` 与合成数据初始化 |
 | 容器安装 | 在新目录运行脚本的 offline 配置、构建、健康检查、样本初始化、两店登录与登出校验，随后停机保留卷 |

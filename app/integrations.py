@@ -9,6 +9,7 @@ import httpx
 
 from .core import Actor, peer
 from .corpus import fingerprint
+from .provenance import demo_enabled, product_id
 
 
 def decode(response: httpx.Response, service: str) -> object:
@@ -25,9 +26,13 @@ def decode(response: httpx.Response, service: str) -> object:
 
 def fetch_export(me: Actor, kind: str) -> tuple[dict, dict]:
     """按 me 店铺身份和 kind 格式取批准导出，返回版本映射和清单凭据字典二元组，格式异常抛 HTTPException。"""
+    sku = product_id()
     res = peer("atlas-conversations", me, "GET", f"/api/exports/{kind}",
-               params={"product_id": "TRAVEL-01"}, timeout=10)
+               params={"product_id": sku}, timeout=10)
     rows = decode(res, "P02")
+    environment = res.headers.get("x-atlas-environment", "")
+    if not demo_enabled() and environment != "production":
+        raise HTTPException(409, "正式环境需要由生产 P02 提供带环境声明的导出")
     export_id = res.headers.get("x-export-id", "")
     if not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", export_id) or not isinstance(rows, list):
         raise HTTPException(502, "P02 缺少导出编号或样本数组")
@@ -35,17 +40,20 @@ def fetch_export(me: Actor, kind: str) -> tuple[dict, dict]:
         raise HTTPException(413, "请将上游商品批次缩小到 500 条以内")
     indexed = {}
     for row in rows:
-        if (not isinstance(row, dict) or row.get("product_id") != "TRAVEL-01"
+        if (not isinstance(row, dict) or row.get("product_id") != sku
                 or not isinstance(row.get("id"), str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", row["id"])
                 or type(row.get("version")) is not int or row["version"] < 1
                 or not isinstance(row.get("conversation_id"), str) or not row["conversation_id"]
                 or row.get("status", "approved") != "approved" or row.get("active", True) is not True):
             raise HTTPException(502, "P02 样本缺少批准版本、会话或商品归属")
+        if not demo_enabled() and (row.get("source_version") == "demo-v1" or row.get("annotation") == "demo"):
+            raise HTTPException(409, "P02 批次包含演示样本，禁止进入正式训练")
         key = (row["id"], row["version"])
         if key in indexed:
             raise HTTPException(502, "P02 同一批准版本出现重复记录")
         indexed[key] = row
-    return indexed, {"id": export_id, "digest": hashlib.sha256(res.content).hexdigest(), "count": len(rows)}
+    return indexed, {"id": export_id, "digest": hashlib.sha256(res.content).hexdigest(), "count": len(rows),
+                     "environment": environment, "product_id": sku}
 
 
 def approved_rows(me: Actor) -> tuple[list[dict], dict]:
@@ -107,7 +115,7 @@ def submit_case(me: Actor, run_id: str, question: str, fact: str) -> str:
     response = peer("atlas-evals", me, "POST", "/api/cases", timeout=8,
                     headers={"Idempotency-Key": f"tuning-{run_id}"},
                     json={"name": f"风格事实保留 {run_id[:8]}", "input": question,
-                          "expected": fact, "category": "rag"})
+                          "expected": fact, "category": "rag", "product_id": product_id()})
     data = decode(response, "P03")
     if not isinstance(data, dict) or not isinstance(data.get("id"), str) or not re.fullmatch(
             r"[a-zA-Z0-9_-]{1,100}", data["id"]):

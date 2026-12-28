@@ -9,6 +9,7 @@ from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from .core import Base
 from .corpus import fingerprint
+from .provenance import check_source, demo_enabled
 from .style import MODEL, base_weights, safety_gate
 
 
@@ -155,6 +156,21 @@ def load_model(session: Session, shop: str, run_id: str) -> tuple[str, list]:
             raise HTTPException(409, "基线安全检查失败")
         return f"{MODEL}/base", weights
     run = owned(session, Run, shop, run_id)
+    if not demo_enabled():
+        # 线上读取不能仅信任历史发布时的安全位。候选预览、三版对照和在线推理共用此处的来源检查。
+        data = owned(session, Snapshot, shop, run.dataset_id)
+        check_source(data.source, data.rows, data.exports)
+        if data.digest != run.digest or fingerprint(data.rows) != data.digest:
+            raise HTTPException(409, "正式模型与训练快照的摘要不符")
+        if run.stage == "dpo" and run.parent_id:
+            parent = owned(session, Run, shop, run.parent_id)
+            # 只允许一层 SFT 父作业，避免沿错误或循环引用递归加载。
+            if (parent.stage != "sft" or parent.parent_id is not None or parent.dataset_id != data.id
+                    or parent.digest != data.digest):
+                raise HTTPException(409, "正式模型父版本来源不一致")
+            load_model(session, shop, parent.id)
+        elif run.stage != "sft" or run.parent_id is not None:
+            raise HTTPException(409, "正式模型的训练阶段或父版本不完整")
     if (run.status != "succeeded" or not run.safety_passed or not safety_gate(run.weights)
             or artifact_id(run, run.weights) != run.artifact):
         raise HTTPException(409, "训练尚未成功，或产物完整性与安全检查失败")
