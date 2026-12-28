@@ -113,7 +113,7 @@
     "/api/audit": {
       "get": {
         "summary": "Events",
-        "description": "按 Actor 店铺从 Session 分页读取审计，返回字典，越权或页码无效抛 403 或 422。",
+        "description": "按 Actor 店铺从 Session 分页读取审计，整数 limit 和 offset 限制范围，可选追踪串筛选；返回字典，越权或参数无效抛 HTTPException。",
         "operationId": "events_api_audit_get",
         "parameters": [
           {
@@ -134,6 +134,22 @@
               "type": "integer",
               "default": 0,
               "title": "Offset"
+            }
+          },
+          {
+            "name": "trace_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Trace Id"
             }
           }
         ],
@@ -156,6 +172,44 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ready": {
+      "get": {
+        "summary": "Ready",
+        "description": "接收 Request，仅返回包含 ready 布尔值的 JSONResponse，未就绪为 503，无预期异常。",
+        "operationId": "ready_ready_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/readiness": {
+      "get": {
+        "summary": "Diagnostics",
+        "description": "按 Request 与已认证管理员 me（Actor）实时核验本店，返回字典，未登录或越权由依赖抛 HTTPException。",
+        "operationId": "diagnostics_api_admin_readiness_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Diagnostics Api Admin Readiness Get"
                 }
               }
             }
@@ -486,6 +540,48 @@
         }
       }
     },
+    "/api/runs/{run_id}/cancel": {
+      "post": {
+        "summary": "Cancel Training",
+        "description": "根据 run_id 字符串、session 会话和 me 操作员取消作业，返回当前状态字典，无权限或状态冲突抛 HTTPException。",
+        "operationId": "cancel_training_api_runs__run_id__cancel_post",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Run Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Cancel Training Api Runs  Run Id  Cancel Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/ranking": {
       "post": {
         "summary": "Benchmark",
@@ -688,6 +784,67 @@
                   "type": "object",
                   "additionalProperties": true,
                   "title": "Response Report Api Blind  Run Id  Report Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runs/{run_id}/admission": {
+      "get": {
+        "summary": "Admission",
+        "description": "按 run_id 字符串、session 会话、me 员工和 study_id 可空实验号返回门禁字典，越权或依赖不可用抛 HTTPException。",
+        "operationId": "admission_api_runs__run_id__admission_get",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Run Id"
+            }
+          },
+          {
+            "name": "study_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64,
+                  "pattern": "^[a-zA-Z0-9_-]+$"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Study Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Admission Api Runs  Run Id  Admission Get"
                 }
               }
             }
@@ -986,6 +1143,38 @@
             ],
             "title": "Mode",
             "default": "cpu"
+          },
+          "documents": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/Document"
+                },
+                "type": "array",
+                "maxItems": 100,
+                "minItems": 20
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Documents"
+          },
+          "questions": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/Question"
+                },
+                "type": "array",
+                "maxItems": 100,
+                "minItems": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Questions"
           }
         },
         "additionalProperties": false,
@@ -1024,6 +1213,31 @@
         ],
         "title": "Contrast",
         "description": "绑定一个 DPO 产物进行三阶段对照。"
+      },
+      "Document": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "maxLength": 64,
+            "minLength": 1,
+            "pattern": "^[a-zA-Z0-9_-]+$",
+            "title": "Id"
+          },
+          "text": {
+            "type": "string",
+            "maxLength": 1000,
+            "minLength": 1,
+            "title": "Text"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "id",
+          "text"
+        ],
+        "title": "Document",
+        "description": "店铺自有知识编号与无敏感内容的正文。"
       },
       "Gateway": {
         "properties": {
@@ -1114,6 +1328,15 @@
             "maxLength": 80,
             "minLength": 1,
             "title": "Name"
+          },
+          "format": {
+            "type": "string",
+            "enum": [
+              "sharegpt",
+              "openai"
+            ],
+            "title": "Format",
+            "default": "sharegpt"
           }
         },
         "additionalProperties": false,
@@ -1127,6 +1350,15 @@
       },
       "Job": {
         "properties": {
+          "backend": {
+            "type": "string",
+            "enum": [
+              "cpu",
+              "llamafactory"
+            ],
+            "title": "Backend",
+            "default": "cpu"
+          },
           "dataset_id": {
             "type": "string",
             "maxLength": 64,
@@ -1179,7 +1411,7 @@
           "request_id"
         ],
         "title": "Job",
-        "description": "固定快照、阶段、父版本、轮数和幂等键的 CPU 作业。"
+        "description": "固定快照、阶段、后端、父版本、轮数和幂等键的训练作业。"
       },
       "Login": {
         "properties": {
@@ -1304,6 +1536,36 @@
         "title": "Preview",
         "description": "当前发布或内部候选预览，文本和语音共享一份模型指针。"
       },
+      "Question": {
+        "properties": {
+          "question": {
+            "type": "string",
+            "maxLength": 500,
+            "minLength": 1,
+            "title": "Question"
+          },
+          "expected": {
+            "items": {
+              "type": "string",
+              "maxLength": 64,
+              "minLength": 1,
+              "pattern": "^[a-zA-Z0-9_-]+$"
+            },
+            "type": "array",
+            "maxItems": 100,
+            "minItems": 1,
+            "title": "Expected"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "question",
+          "expected"
+        ],
+        "title": "Question",
+        "description": "评测问题和非空相关知识标注，答案只用于统计。"
+      },
       "Revision": {
         "properties": {
           "revision": {
@@ -1335,6 +1597,20 @@
             "minLength": 1,
             "pattern": "^[a-zA-Z0-9_-]+$",
             "title": "Run Id"
+          },
+          "study_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64,
+                "minLength": 1,
+                "pattern": "^[a-zA-Z0-9_-]+$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Study Id"
           }
         },
         "additionalProperties": false,

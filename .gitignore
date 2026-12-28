@@ -49,3 +49,11 @@ playwright-report/
 *.swp
 
 /artifacts/
+
+# 只读部署资源、外部模型与本地推理缓存
+/models/
+*.safetensors
+*.gguf
+*.onnx
+*.pt
+*.pth

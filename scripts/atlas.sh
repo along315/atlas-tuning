@@ -11,18 +11,22 @@ unset COMPOSE_FILE COMPOSE_PROFILES COMPOSE_PROJECT_NAME COMPOSE_ENV_FILES COMPO
 unset POSTGRES_PASSWORD ATLAS_DB_PASSWORD ATLAS_PORT ATLAS_SECURE_COOKIE ATLAS_ORIGINS
 unset ATLAS_BOOTSTRAP_SCHEMA ATLAS_RUNTIME_ENV_FILE ATLAS_PEERS_JSON ATLAS_SERVICES_JSON
 unset ATLAS_LLM_MODE ATLAS_LLM_MODEL OLLAMA_HOST ATLAS_LLM_APPKEY ATLAS_LLM_BASE_URL
-unset ATLAS_PASSWORD ATLAS_SEED_PASSWORD
+unset ATLAS_PASSWORD ATLAS_SEED_PASSWORD ATLAS_INSTANCE_ID FORWARDED_ALLOW_IPS ATLAS_MODELS_DIR
 
 # 显示命令用法。无参数，返回状态 0，标准输出不可写时返回非零。
 usage() {
     cat <<'HELP'
 在仓库根目录运行 scripts/atlas.sh 命令 [选项]
   init [--production https://域名] [--port 端口] [--mode cli|offline|appkey]
-       [--ollama-host http://地址:11434] [--model 模型名]
+       [--ollama-host http://地址:11434] [--model 模型名] [--instance-id 实例标识]
   up [首次初始化选项]             构建并等待服务就绪，首次可用 --offline
   config                         仅校验配置，不展示密钥，不启动容器
+  model-pull 模型名[:版本]          仅为本仓托管的 Ollama 准备一个额外的本地模型
   seed [--prompt|--password-stdin] 仅为全新本机演示库加载样本，默认生成临时口令文件
   admin 用户名 店铺 显示名 [--password-stdin]  创建管理员，默认隐藏输入
+  account create 用户名 店铺 角色 显示名 [--password-stdin]  创建独立岗位账号
+  account reset 用户名 店铺 角色 [--password-stdin]           重置口令并撤销会话
+  account disable|enable|revoke 用户名 店铺 角色             停用、启用或撤销全部会话
   status | logs [app|db|ollama]  查看容器或最近的日志
   backup                         暂停正在运行的应用，备份数据库与文件卷
   restore 备份目录 restore-新项目名  仅恢复到新卷，不自动启动业务
@@ -75,12 +79,12 @@ ENV
 # 初始化当前仓库。参数为可选的模式、模型、地址、生产来源及端口字符串，成功返回 0。
 # 非法选项、文件冲突或不安全的地址会中止，绝不通过执行配置文件读取参数。
 initialize() {
-    local mode=cli model=qwen2.5:3b host=http://ollama:11434 secure=0 origin='' port suffix
+    local mode=cli model=qwen2.5:3b host=http://ollama:11434 secure=0 origin='' port suffix instance=''
     port=$(sed -n 's/^ATLAS_PORT=\([0-9]*\)$/\1/p' .env.example)
     while (($#)); do
         case $1 in
             --offline) mode=offline; shift; continue ;;
-            --mode|--model|--ollama-host|--production|--port)
+            --mode|--model|--ollama-host|--production|--port|--instance-id)
                 (($# >= 2)) && [[ -n $2 ]] || fail '初始化选项缺少参数。' ;;
             *) fail '未知初始化选项，请查看 help。' ;;
         esac
@@ -90,9 +94,11 @@ initialize() {
             --ollama-host) host=$2 ;;
             --production) secure=1; origin=$2 ;;
             --port) port=$2 ;;
+            --instance-id) instance=$2 ;;
         esac
         shift 2
     done
+    [[ -z $instance || $instance =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,95}$ ]] || fail '实例标识须以字母或数字开头，最长 96 位。'
     [[ $mode =~ ^(cli|appkey|offline)$ ]] || fail '模式可选 cli、appkey 或 offline。'
     [[ $model =~ ^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,126}(:[a-zA-Z0-9._-]{1,64})?$ ]] || fail '模型名格式错误。'
     [[ $host =~ ^https?://[a-zA-Z0-9._-]+(:[0-9]{1,5})?$ ]] || fail 'Ollama 地址需为不含凭据和路径的 HTTP(S) 来源。'
@@ -107,9 +113,18 @@ initialize() {
     for file in .env runtime.env; do
         [[ ! -L $file && ( ! -e $file || -f $file ) ]] || fail "$file 不能是链接或特殊文件。"
     done
+    # 两份文件必须属于同一次初始化。单独重建任何一份都可能让既有卷使用错误的运行档位或口令。
+    if [[ -e .env && ! -e runtime.env || ! -e .env && -e runtime.env ]]; then
+        fail '现有配置不完整，请从同一份安全备份恢复缺失的 .env 或 runtime.env。'
+    fi
+    if [[ -e .env && -n $instance ]]; then
+        [[ $(sed -n 's/^ATLAS_INSTANCE_ID=//p' .env) == "$instance" ]] ||
+            fail '已有实例标识与指定值不一致，请勿覆盖已有部署。'
+    fi
     # 显式请求生产部署时不得悄悄沿用本机 HTTP 配置。
     if ((secure)) && [[ -e .env ]]; then
-        [[ $(sed -n 's/^ATLAS_SECURE_COOKIE=//p' .env) == 1 &&
+        [[ $(sed -n 's/^ATLAS_ENV=//p' runtime.env) == production &&
+            $(sed -n 's/^ATLAS_SECURE_COOKIE=//p' .env) == 1 &&
             $(sed -n 's/^ATLAS_ORIGINS=//p' .env) == "$origin" ]] ||
             fail '已有部署与指定生产来源不一致，未改动配置。请为生产使用全新目录。'
     fi
@@ -117,6 +132,7 @@ initialize() {
         # 随机后缀使同一仓库的多个独立副本也不会误用原部署的数据卷。
         suffix=$(openssl rand -hex 6)
         write_env "$product-$suffix" "$port" "$secure" "$origin" ./runtime.env 1 > "$scratch/base"
+        if [[ -n $instance ]]; then printf 'ATLAS_INSTANCE_ID=%s\n' "$instance" >> "$scratch/base"; fi
         ln -T -- "$scratch/base" .env
         printf '已生成 .env，项目为 %s-%s。\n' "$product" "$suffix"
     else
@@ -127,6 +143,8 @@ initialize() {
 # 仅本机保存。密钥通过安全编辑器写入，含特殊字符的值用单引号包裹。
 ATLAS_ENV=$(if ((secure)); then printf production; else printf development; fi)
 ATLAS_ALLOW_HTTP_PEERS=$(if ((secure)); then printf 0; else printf 1; fi)
+# 仅信任真正的入口代理地址。部署代理后按实际网络修改，禁止使用通配符。
+FORWARDED_ALLOW_IPS=127.0.0.1
 ATLAS_LLM_MODE=$mode
 ATLAS_LLM_MODEL=$model
 OLLAMA_HOST=$host
@@ -142,14 +160,21 @@ ENV
 
 # 将任意个字符串参数逐个传给本仓 Compose。返回对应命令状态，Docker 故障由调用方处理。
 compose() {
-    docker compose --env-file "$env_file" -p "$project" -f compose.yaml -f compose.cli.yaml --profile cli "$@"
+    local -a layers=(-f compose.yaml -f compose.cli.yaml)
+    # 缺省不挂载任何宿主目录。恢复时只加载目标栈设置，不能继承原部署的私有权重。
+    if [[ $env_file == .env ]] && { [[ -e models || -L models ]] || grep -Eq '^[[:space:]]*ATLAS_MODELS_DIR=' "$env_file"; }; then
+        [[ -f compose.models.yaml && ! -L compose.models.yaml ]] || fail '本机模型配置缺少 compose.models.yaml。'
+        layers+=(-f compose.models.yaml)
+    fi
+    docker compose --env-file "$env_file" -p "$project" "${layers[@]}" --profile cli "$@"
 }
 
 # 读取 Compose 解析后的实际参数。无参数，仅返回经过白名单校验的非敏感字段。
 # 配置无效或可能误连其他环境时退出，原始配置、AppKey 和完整连接串不会输出到终端。
 resolve_settings() {
     compose config --format json 2>/dev/null | python3 - "$action" 3<&0 <<'PY'
-import json, os, re, sys
+import ipaddress, json, os, re, sys
+from pathlib import Path
 from urllib.parse import urlsplit
 
 try:
@@ -159,6 +184,18 @@ except ValueError:
     sys.exit("Compose 解析失败，请检查插件版本及两个配置文件的格式。")
 app = config["services"]["app"]
 env = app["environment"]
+for mount in app.get("volumes", []):
+    if mount.get("target") != "/models":
+        continue
+    source = Path(mount["source"])
+    resolved = source.resolve()
+    project = Path.cwd().resolve()
+    # 不接受指向仓库、项目祖先或凭据目录的宽泛挂载，且不能让 Docker 静默创建不存在的路径。
+    if (mount.get("type") != "bind" or mount.get("read_only") is not True
+            or mount.get("bind", {}).get("create_host_path") is True or not source.is_dir()
+            or source.is_symlink() or resolved == project or resolved in project.parents
+            or project in resolved.parents and resolved != project / "models"):
+        sys.exit("本机权重请使用已有的 ./models 或独立的仓外模型目录，必须只读且不可为符号链接。")
 db = config["services"]["db"]["environment"]
 port = app["ports"][0]
 if (len(app["ports"]) != 1 or port["host_ip"] != "127.0.0.1"
@@ -167,13 +204,37 @@ if (len(app["ports"]) != 1 or port["host_ip"] != "127.0.0.1"
 if ("POSTGRES_PASSWORD" in env or db["ATLAS_DB_PASSWORD"] == db["POSTGRES_PASSWORD"]
         or not re.fullmatch("[A-Fa-f0-9]+", db["ATLAS_DB_PASSWORD"])):
     sys.exit("请分离数据库口令，业务数据库口令须为十六进制，应用禁止接收管理员口令。")
+if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,95}", env.get("ATLAS_INSTANCE_ID") or ""):
+    sys.exit("请检查 .env 的实例标识，留空时应能解析到当前 Compose 项目名。")
+if env.get("ATLAS_PASSWORD") or env.get("ATLAS_SEED_PASSWORD"):
+    sys.exit("禁止把账号口令保存到常驻容器环境，请通过一次性口令管道维护账号。")
+try:
+    forwarded = env.get("FORWARDED_ALLOW_IPS", "127.0.0.1")
+    proxies = [ipaddress.ip_network(value.strip()) for value in forwarded.split(",")] if forwarded else []
+    if any(net.prefixlen == 0 or net.network_address.is_multicast for net in proxies):
+        raise ValueError
+except ValueError:
+    sys.exit("请为 FORWARDED_ALLOW_IPS 设置明确的代理 IP 地址或受信网段。")
 cookie = env.get("ATLAS_SECURE_COOKIE")
+deployment = env.get("ATLAS_ENV")
+if cookie == "1" and (deployment != "production" or env.get("ATLAS_ALLOW_HTTP_PEERS", "0") != "0"):
+    sys.exit("HTTPS 部署需要 ATLAS_ENV=production 并关闭明文对端。")
+if cookie == "0" and deployment not in ("development", "test"):
+    sys.exit("本机 HTTP 部署须在 runtime.env 明确开发或测试环境。")
 origins = env.get("ATLAS_ORIGINS", "").split(",")
 if cookie == "0":
     if origins != ["http://127.0.0.1:" + str(port["published"])]:
         sys.exit("本机 HTTP 演示仅允许当前回环地址，请同步更新端口与来源。")
 elif cookie != "1" or not all(re.fullmatch(r"https://[A-Za-z0-9.-]+(:[0-9]{1,5})?", value) for value in origins):
     sys.exit("生产模式须开启安全 Cookie，并配置完整的 HTTPS 来源。")
+try:
+    for origin in origins:
+        if not urlsplit(origin).hostname or urlsplit(origin).port == 0:
+            raise ValueError
+    if env.get("ATLAS_BOOTSTRAP_SCHEMA") not in ("0", "1"):
+        raise ValueError
+except ValueError:
+    sys.exit("来源主机、端口或建表配置不合法。")
 mode = env.get("ATLAS_LLM_MODE", "")
 model = env.get("ATLAS_LLM_MODEL", "")
 host = env.get("OLLAMA_HOST", "")
@@ -229,9 +290,32 @@ load_project() {
             compose config --quiet 2>/dev/null || fail 'Compose 配置解析失败。'
             return ;;
     esac
-    local settings
+    local settings configured_models
+    if grep -Eq '^[[:space:]]*ATLAS_MODELS_DIR=' "$env_file"; then
+        configured_models=$(sed -n 's/^[[:space:]]*ATLAS_MODELS_DIR=//p' "$env_file")
+        [[ $configured_models == /* || $configured_models == ./models ]] ||
+            fail 'ATLAS_MODELS_DIR 应使用未加引号的仓外绝对路径或 ./models。'
+    fi
     settings=$(resolve_settings) || fail '配置校验未通过。'
     read -r mode model managed port secure <<< "$settings"
+}
+
+# 为本项目托管的 Ollama 准备一个命名模型。参数为模型名和可选标签组成的字符串。
+# 仅执行固定的 show 与 pull 命令，成功返回 0，非托管模式、模型名错误和拉取失败时退出。
+pull_model() {
+    (($# == 1)) || fail 'model-pull 仅接受一个模型名称。'
+    local target=$1
+    [[ $mode == cli && $managed == 1 ]] || fail 'model-pull 只支持本仓托管的 Ollama，其他模式请由模型服务方管理。'
+    [[ $target =~ ^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,126}(:[a-zA-Z0-9._-]{1,64})?$ &&
+        $target != */ && $target != *..* && $target != *//* && $target != */:* &&
+        ${target,,} != *:cloud && ${target,,} != *-cloud ]] || fail '模型名或标签不合法，仅限本地可执行的模型。'
+    compose up -d --wait --wait-timeout 180 ollama
+    if ! compose exec -T ollama ollama show "$target" >/dev/null 2>&1; then
+        compose exec -T ollama ollama pull "$target"
+        compose exec -T ollama ollama show "$target" >/dev/null ||
+            fail '下载后未确认本地模型，请核对模型服务。'
+    fi
+    printf '本仓托管服务已确认模型 %s，未更改文本主模型或业务配置。\n' "$target"
 }
 
 # 启动依赖并等待健康检查。无参数，成功返回 0，构建、模型检查或服务就绪失败时退出。
@@ -298,7 +382,8 @@ from app import bootstrap
 from app.core import Base, PRODUCT, SessionLocal, engine
 
 # 在实际容器中复核模式，避免仅编辑宿主文件就绕过已运行的生产环境限制。
-if (os.getenv("ATLAS_SECURE_COOKIE") != "0" or os.getenv("ATLAS_LLM_MODE") not in ("cli", "offline")
+if (os.getenv("ATLAS_ENV") not in ("development", "test") or os.getenv("ATLAS_SECURE_COOKIE") != "0"
+        or os.getenv("ATLAS_LLM_MODE") not in ("cli", "offline")
         or json.loads(os.environ["ATLAS_PEERS_JSON"]) or json.loads(os.environ["ATLAS_SERVICES_JSON"])
         or engine.url.get_backend_name() != "postgresql" or engine.url.host != "db"
         or engine.url.database != "atlas" or PRODUCT != sys.argv[1]):
@@ -357,6 +442,40 @@ create_admin() {
         exec python -m app.bootstrap --role=admin --username="$1" --shop="$2" --name="$3"
     ' atlas-admin "$1" "$2" "$3"
     printf '管理员已创建，请经当前部署入口核验店铺与权限。\n'
+}
+
+# 维护指定店铺的账号。参数为动作、用户名、店铺、原角色、可选显示名和口令输入方式。
+# 成功返回 0，角色或店铺不符、账号冲突、停用最后一名管理员时返回非零。
+manage_account() {
+    (($# >= 4)) || fail '用法为 account 操作 用户名 店铺 角色 [显示名] [--password-stdin]。'
+    local task=$1 user=$2 shop=$3 role=$4 password=''
+    shift 4
+    [[ $user =~ ^[a-zA-Z0-9._@-]{1,100}$ && $shop =~ ^[a-zA-Z0-9_-]{1,100}$ ]] ||
+        fail '账号或店铺标识不合法。'
+    [[ $role =~ ^(admin|operator|reviewer|agent|visitor)$ ]] || fail '角色无效。'
+    local -a args=("--username=$user" "--shop=$shop" "--role=$role")
+    case $task in
+        create)
+            (($# == 1 || $# == 2)) && [[ -n $1 ]] || fail '创建账号需要显示名及可选的口令输入方式。'
+            args+=("--name=$1")
+            shift ;;
+        reset)
+            (($# <= 1)) || fail '重置口令仅接受可选的口令输入方式。'
+            args+=(--reset-password) ;;
+        disable|enable|revoke)
+            (($# == 0)) || fail '状态维护不接受显示名或口令。'
+            compose exec -T app python -m app.bootstrap "${args[@]}" --manage="$task"
+            printf '已更新账号状态并撤销原会话。\n'
+            return ;;
+        *) fail '账号操作应为 create、reset、disable、enable 或 revoke。' ;;
+    esac
+    read_password "${1:---prompt}"
+    printf '%s\n' "$password" | compose exec -T app sh -ec '
+        IFS= read -r ATLAS_PASSWORD
+        export ATLAS_PASSWORD
+        exec python -m app.bootstrap "$@"
+    ' atlas-account "${args[@]}"
+    printf '账号维护已完成，请使用本店账号重新验证。\n'
 }
 
 # 检查备份的归属、摘要和归档结构。参数为备份目录字符串，成功返回 0，内容异常时退出。
@@ -472,6 +591,9 @@ with tarfile.open(fileobj=sys.stdin.buffer, mode="r|gz") as archive:
     compose exec -T db pg_restore -U postgres -d atlas --exit-on-error --single-transaction < "$dir/atlas.dump"
     compose exec -T db psql -X -v ON_ERROR_STOP=1 -U postgres -d atlas -Atqc \
         'SELECT 1 FROM public.atlas_accounts LIMIT 1' >/dev/null
+    # 备份中的浏览器会话不应在恢复副本复活，即使运维随后复用旧实例标识。
+    compose exec -T db psql -X -v ON_ERROR_STOP=1 -U postgres -d atlas -1 -c \
+        'DELETE FROM public.atlas_sessions; DELETE FROM public.atlas_login_rate;' >/dev/null
     printf '已恢复至 %s，独立配置在 %s。应用未启动，数据库将停止。\n' "$project" "$env_file"
 )
 
@@ -508,7 +630,7 @@ main() {
         help|-h|--help) usage; return ;;
         status|backup|config|test|down) (($# == 0)) || fail '该命令不接受额外参数。' ;;
         logs) (($# <= 1)) && [[ ${1:-app} =~ ^(app|db|ollama)$ ]] || fail '日志目标可选 app、db 或 ollama。' ;;
-        up|init|seed|admin|restore) ;;
+        up|init|seed|admin|account|model-pull|restore) ;;
         *) fail '未知命令，请查看 scripts/atlas.sh help。' ;;
     esac
     product=$(sed -n 's/^PRODUCT = "\(atlas-[a-z0-9-]*\)"$/\1/p' app/core.py)
@@ -537,6 +659,8 @@ main() {
         up) start_stack ;;
         seed) seed_demo "$@" ;;
         admin) create_admin "$@" ;;
+        account) manage_account "$@" ;;
+        model-pull) pull_model "$@" ;;
         status) compose ps -a ;;
         logs) compose logs --since 15m --tail 150 "$@" ;;
         backup) backup_stack ;;

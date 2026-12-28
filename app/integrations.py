@@ -1,6 +1,8 @@
 """P02 数据产品和 P03 评测服务的有界、按租户授权的适配层。"""
 
 import hashlib
+import json
+from collections import Counter
 import re
 import unicodedata
 
@@ -56,8 +58,44 @@ def fetch_export(me: Actor, kind: str) -> tuple[dict, dict]:
                      "environment": environment, "product_id": sku}
 
 
-def approved_rows(me: Actor) -> tuple[list[dict], dict]:
-    """用 me 身份拉取 ShareGPT 与 DPO，按批准版本配对，返回样本列表和导出字典，错版抛 HTTPException。"""
+def openai_rows(me: Actor, rows: list[dict]) -> dict:
+    """读取 me 店铺的 OpenAI JSONL，按 rows 批准样本列表核对来源后更新原列表，返回导出凭据字典，错版或异常抛 HTTPException。"""
+    sku = product_id()
+    response = peer("atlas-conversations", me, "GET", "/api/exports/openai",
+                    params={"product_id": sku}, timeout=10)
+    if response.status_code != 200 or len(response.content) > 16 * 1024 * 1024:
+        raise HTTPException(502, "P02 的 OpenAI 文件不可用或超过单批限制")
+    key = response.headers.get("x-export-id", "")
+    env = response.headers.get("x-atlas-environment", "")
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", key) or (not demo_enabled() and env != "production"):
+        raise HTTPException(409, "OpenAI 导出缺少有效编号或正式环境声明")
+    try:
+        lines = response.content.decode("utf-8-sig").splitlines()
+        if len(lines) != len(rows):
+            raise ValueError("两次批准导出记录数不相等")
+        turns = []
+        for line in lines:
+            record = json.loads(line)
+            if record.get("product_id", sku) != sku or record.get("active", True) is not True:
+                raise ValueError("商品或批准状态异常")
+            messages = record["messages"]
+            if not isinstance(messages, list) or any(set(m) != {"role", "content"} for m in messages):
+                raise ValueError("OpenAI 消息字段不符合约定")
+            turns.append(messages)
+        # 标准 JSONL 可能没有会话编号，按每轮角色和全文的多重集合校验，不依赖跨请求行序。
+        by_digest = {fingerprint(turn): turn for turn in turns}
+        if Counter(map(fingerprint, turns)) != Counter(fingerprint(row["messages"]) for row in rows):
+            raise ValueError("批准快照与 OpenAI 文件错版")
+        for row in rows:
+            row["messages"] = by_digest[fingerprint(row["messages"])]
+    except (ValueError, UnicodeError, AttributeError, TypeError, KeyError, RecursionError) as exc:
+        raise HTTPException(409, "OpenAI JSONL 与已批准会话不一致，请重新导入") from exc
+    return {"id": key, "digest": hashlib.sha256(response.content).hexdigest(), "count": len(lines),
+            "environment": env, "product_id": sku}
+
+
+def approved_rows(me: Actor, source_format: str = "sharegpt") -> tuple[list[dict], dict]:
+    """用 me 身份与 source_format 字符串拉取指定对话格式和 DPO，按批准版本配对，返回样本列表和导出字典，错版抛 HTTPException。"""
     conversations, sft = fetch_export(me, "sharegpt")
     preferences, dpo = fetch_export(me, "dpo")
     if not preferences.keys() <= conversations.keys():
@@ -79,7 +117,10 @@ def approved_rows(me: Actor) -> tuple[list[dict], dict]:
         # 不存个人会话编号或标注人，保留可经服务端导出清单回查的批准版本。
         rows.append({"conversation": fingerprint(["p02", row["conversation_id"]]),
                      "source": f"p02/{key[0]}@{key[1]}", "messages": messages, "preference": pref})
-    return rows, {"sharegpt": sft, "dpo": dpo}
+    exports = {"sharegpt": sft, "dpo": dpo}
+    if source_format == "openai":
+        exports["openai"] = openai_rows(me, rows)
+    return rows, exports
 
 
 def verify_exports(me: Actor, exports: dict) -> None:
@@ -87,6 +128,8 @@ def verify_exports(me: Actor, exports: dict) -> None:
     if not exports:
         return
     pending = {v["id"]: (kind, v) for kind, v in exports.items()}
+    if len(pending) != len(exports):
+        raise HTTPException(409, "不同格式导出不能共用同一清单编号")
     # 清单按时间倒序分页，旧快照超过检查边界必须重取，禁止在上游失联时绕过撤销检查。
     for offset in range(0, 500, 50):
         res = peer("atlas-conversations", me, "GET", "/api/exports",
@@ -101,7 +144,8 @@ def verify_exports(me: Actor, exports: dict) -> None:
                 continue
             kind, expected = pending.pop(item["id"])
             if (item.get("format") != kind or item.get("digest") != expected["digest"]
-                    or item.get("affected") != 0 or item.get("count") != expected["count"]):
+                    or type(item.get("affected")) is not int or item["affected"] != 0
+                    or type(item.get("count")) is not int or item["count"] != expected["count"]):
                 raise HTTPException(409, "P02 快照已变更或撤回，请重新导入批准版本")
         if not pending:
             return

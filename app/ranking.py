@@ -10,7 +10,8 @@ from urllib.parse import urlsplit
 from fastapi import HTTPException
 import httpx
 
-from .corpus import fingerprint, plain
+from .corpus import fingerprint, plain, safe_text
+from .provenance import demo_enabled, product_id
 
 
 # 语义词表在训练与推理间共享。词表仅编码同义概念，不包含知识编号或目标排名。
@@ -94,15 +95,18 @@ def joint_features(query: str, document: str) -> tuple[float, ...]:
     """对 query 和 document 两字符串执行单层联合注意力，返回定长池化特征元组，无业务异常。"""
     left, right = tokens(query), tokens(document)
     pair = left + right
+    # 自有长文档可能让逐词遍历全文的成本呈平方增长，先按词频聚合相同注意力项。
+    pair_counts = Counter(pair)
     fractions = []
     for side, start in ((left, len(left)), (right, 0)):
         pooled = [[], []]
+        opposite = right if start else left
+        opposite_counts = Counter(opposite)
         for token in side:
             # 同一个联合序列内用概念独热向量作 Q/K，段标志作 V。按相等项数合并指数项，
             # 与逐个计算 softmax 等价，能保留另一段对于当前词的注意力份额。
-            same = pair.count(token)
-            opposite = right if start else left
-            match = opposite.count(token)
+            same = pair_counts[token]
+            match = opposite_counts[token]
             boost = math.exp(5) - 1
             attention = (len(opposite) + match * boost) / (len(pair) + same * boost)
             pooled[int(token >= len(CONCEPTS))].append(attention)
@@ -188,31 +192,75 @@ def tei_scores(query: str, texts: list[str]) -> list[float]:
         raise HTTPException(502, "TEI 精排分数或候选索引无效") from exc
 
 
-def evaluate(mode: str = "cpu") -> dict:
-    """在 mode 字符串所选 CPU 或 TEI 模式运行同快照对照，返回明细与统计字典，远端异常抛 HTTPException。"""
+def inputs(documents: list[dict] | None, questions: list[dict] | None) -> tuple[dict, list, str, str]:
+    """将 documents 可空文档列表与 questions 可空题库列表转为文档映射、题目、来源和摘要，非法输入抛 HTTPException。"""
+    if documents is None and questions is None:
+        if not demo_enabled():
+            raise HTTPException(422, "正式精排实验需要提交本店文档和标注问题")
+        docs = {f"K{i:02d}": text for i, text in enumerate(DOCUMENTS)}
+        labels = [(q, [f"K{i:02d}" for i in ids]) for q, ids in LABELS]
+        return docs, labels, "synthetic", fingerprint([DOCUMENTS, LABELS])
+    if not documents or not questions:
+        raise HTTPException(422, "文档与问题必须同时提交")
+    try:
+        docs = {item["id"]: safe_text(item["text"]) for item in documents}
+        labels = [(item["question"], item["expected"]) for item in questions]
+        if (len(docs) != len(documents) or len(set(map(plain, docs.values()))) != len(docs)
+                or any(not plain(row["text"]) or docs[row["id"]] != row["text"] for row in documents)):
+            raise ValueError("知识库存在重复编号、重复正文或空白内容")
+        if len({plain(q) for q, _ in labels}) != len(questions):
+            raise ValueError("题目重复，拒绝重复加权")
+        for question, expected in labels:
+            if (safe_text(question) != question or not plain(question)
+                    or not set(expected) <= set(docs) or len(set(expected)) != len(expected)):
+                raise ValueError("标注含未知或重复知识编号，或问题无效")
+    except ValueError as exc:
+        raise HTTPException(422, "请检查敏感内容、重复问题、文档与标注编号") from exc
+    # 文档顺序决定同分时的排名，必须作为快照的一部分冻结。
+    return docs, labels, "custom", fingerprint([list(docs.items()), labels])
+
+
+def decision(details: list[dict]) -> dict:
+    """从 details 逐题结果列表计算非退化选择并返回原因字典，缺少必要字段抛 KeyError。"""
+    regressions = sum(bool((set(row["expected"]) & set(row["before"])) - set(row["after"])) for row in details)
+    has_hit = any(set(row["expected"]) & set(row["after"]) for row in details)
+    # 整体均值上升也可能掩盖一条重要知识消失，保留逐题证据并整批退回原序。
+    accepted = not regressions and has_hit
+    return {"accepted": accepted, "regressions": regressions,
+            "selected": "reranked" if accepted else "baseline",
+            "reason": ("精排未丢失原有相关文档" if accepted else
+                       "精排丢失原有相关文档，保留粗召回前五" if regressions else "没有命中标注，保留粗召回前五")}
+
+
+def evaluate(mode: str = "cpu", documents: list[dict] | None = None, questions: list[dict] | None = None) -> dict:
+    """按 mode 字符串、documents 和 questions 可空列表运行同快照对照，返回明细与统计字典，数据或推理异常抛 HTTPException。"""
+    docs, labels, source, snapshot = inputs(documents, questions)
+    # 先核对部署商品，再允许用户提交的文档进入外部向量服务。
+    sku = product_id()
+    ids = list(docs)
     external = mode == "tei"
     if external and not all(os.getenv(f"ATLAS_TEI_{kind}_MODEL") for kind in ("EMBED", "RERANK")):
         raise HTTPException(503, "请配置 TEI 嵌入与精排模型的精确版本")
     index_start = perf_counter()
-    vectors = tei_embed(list(DOCUMENTS)) if external else [embedding(text) for text in DOCUMENTS]
+    vectors = tei_embed(list(docs.values())) if external else [embedding(text) for text in docs.values()]
     index_ms = (perf_counter() - index_start) * 1000
     details = []
-    for question, expected in LABELS:
+    for question, expected in labels:
         start = perf_counter()
         vector = tei_embed([question])[0] if external else embedding(question)
         if len(vector) != len(vectors[0]):
             raise HTTPException(502, "索引与查询向量维度不同，停止对照")
         similarities = [sum(a * b for a, b in zip(vector, doc)) for doc in vectors]
-        recalled = sorted(range(len(DOCUMENTS)), key=similarities.__getitem__, reverse=True)[:20]
+        recalled = sorted(range(len(ids)), key=similarities.__getitem__, reverse=True)[:20]
         baseline_ms = (perf_counter() - start) * 1000
-        texts = [DOCUMENTS[i] for i in recalled]
+        texts = [docs[ids[i]] for i in recalled]
         scores = tei_scores(question, texts) if external else local_scores(question, texts)
         after = [recalled[i] for i in sorted(range(len(recalled)), key=scores.__getitem__, reverse=True)[:5]]
         elapsed_ms = (perf_counter() - start) * 1000
         details.append({
-            "question": question, "expected": [f"K{i:02d}" for i in expected],
-            "recalled": [f"K{i:02d}" for i in recalled], "before": [f"K{i:02d}" for i in recalled[:5]],
-            "after": [f"K{i:02d}" for i in after], "baseline_ms": baseline_ms, "reranked_ms": elapsed_ms,
+            "question": question, "expected": expected,
+            "recalled": [ids[i] for i in recalled], "before": [ids[i] for i in recalled[:5]],
+            "after": [ids[i] for i in after], "baseline_ms": baseline_ms, "reranked_ms": elapsed_ms,
             "similarities": [similarities[i] for i in recalled], "scores": scores,
         })
 
@@ -225,10 +273,14 @@ def evaluate(mode: str = "cpu") -> dict:
                 "recall": sum(counts) / sum(len(row["expected"]) for row in details),
                 "latency_ms": sum(row[timing] for row in details) / total}
 
-    return {"snapshot": fingerprint([DOCUMENTS, LABELS]), "queries": len(details), "k": 5, "recall_k": 20,
+    verdict = decision(details)
+    for detail in details:
+        detail["selected"] = detail["after"] if verdict["accepted"] else detail["before"]
+    return {"source": source, "product_id": sku, "snapshot": snapshot, "decision": verdict,
+            "queries": len(details), "k": 5, "recall_k": 20,
             "encoder": os.environ["ATLAS_TEI_EMBED_MODEL"] if external else "中文同义概念向量 v1",
             "reranker": os.environ["ATLAS_TEI_RERANK_MODEL"] if external else "单层联合注意力 CPU v1",
             "dimension": len(vectors[0]), "metric": "cosine", "mode": mode, "index_ms": index_ms,
             "baseline": summary("before", "baseline_ms"), "reranked": summary("after", "reranked_ms"),
             "retrieval": summary("recalled", "baseline_ms"), "details": details,
-            "documents": {f"K{i:02d}": text for i, text in enumerate(DOCUMENTS)}}
+            "documents": docs}

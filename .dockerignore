@@ -29,3 +29,4 @@
 **/.npmrc
 **/.git
 **/.DS_Store
+/models/

@@ -60,6 +60,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
       - name: 校验 PostgreSQL、静态首页、登录与重启后的持久性
         shell: bash
         run: |
@@ -103,3 +104,7 @@ jobs:
               client.post("/api/auth/logout").raise_for_status()
               assert client.get("/api/auth/me").status_code == 401
           PY
+      - name: 正式模式空库安装与两店隔离
+        run: ./scripts/verify-release.sh fresh
+      - name: 从上一发布版本带数据升级
+        run: ./scripts/verify-release.sh upgrade

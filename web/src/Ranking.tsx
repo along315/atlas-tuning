@@ -1,6 +1,7 @@
 import { useState, type ChangeEvent, type FormEvent, type ReactNode } from 'react'
-import { ArrowRight, Check, GitCompareArrows, Play, Search } from 'lucide-react'
+import { ArrowRight, Check, GitCompareArrows, Search } from 'lucide-react'
 import { percent, ReadState, useRead, when } from './LabFrame'
+import { BenchmarkForm } from './BenchmarkForm'
 import type { Ranking, Tools } from './LabModel'
 
 /** 标示命中标签并给出文档内容。参数 ids 和 expected 为文档编号数组、docs 为正文字典，返回行内标签数组，不抛异常。 */
@@ -12,7 +13,8 @@ function documents(ids: string[], expected: string[], docs: Record<string, strin
 }
 
 /** 呈现最近精排快照及逐题候选。参数 props 为 Tools，包含后端数据与权限回调，返回精排工作区，不抛异常。 */
-export function RankingStudy({ data, version, post, train, busy }: Tools) {
+export function RankingStudy(props: Tools) {
+  const { data, version, train, busy } = props
   const [query, setQuery] = useState('')
   const [change, setChange] = useState('')
   const [studyId, setStudyId] = useState('')
@@ -20,12 +22,8 @@ export function RankingStudy({ data, version, post, train, busy }: Tools) {
   const [lookup, setLookup] = useState('')
   const read = useRead<Ranking>(studyId ? '/api/ranking/' + encodeURIComponent(studyId) : '', version + ticket)
   const study = studyId ? read.data : data.ranking
-  /** 运行固定快照对照。参数 event 为表单提交事件，无返回值，请求错误由工作区显示。 */
-  function execute(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault()
-    const fields = new FormData(event.currentTarget)
-    void post('/api/ranking', { mode: fields.get('mode') }, '已生成精排对照。')
-  }
+  /** 成功提交后按返回编号回读，防止并发实验覆盖本次结果。参数 id 为编号字符串，无返回值，不抛异常。 */
+  function show(id: string) { setLookup(id); setStudyId(id); setTicket(ticket + 1); setQuery(''); setChange('') }
   /** 编辑关键词。参数 event 为输入变更事件，无返回值，不抛异常。 */
   function search(event: ChangeEvent<HTMLInputElement>) { setQuery(event.target.value) }
   /** 选择命中变化。参数 event 为下拉框变更事件，无返回值，不抛异常。 */
@@ -33,7 +31,7 @@ export function RankingStudy({ data, version, post, train, busy }: Tools) {
   /** 编辑实验编号。参数 event 为输入框变更事件，无返回值，不抛异常。 */
   function edit(event: ChangeEvent<HTMLInputElement>) { setLookup(event.target.value) }
   /** 读取历史实验或清空编号回到最新。参数 event 为表单提交事件，无返回值，不抛异常。 */
-  function find(event: FormEvent<HTMLFormElement>) { event.preventDefault(); setStudyId(lookup.trim()) }
+  function find(event: FormEvent<HTMLFormElement>) { event.preventDefault(); show(lookup.trim()) }
   /** 仅重试当前历史编号。无参数，无返回值，不抛异常。 */
   function retry() { setTicket(ticket + 1) }
   const rows: ReactNode[] = []
@@ -43,7 +41,10 @@ export function RankingStudy({ data, version, post, train, busy }: Tools) {
     const after = row.after.filter(contains)
     /** 查验文档是否在当前题目的标注集中。参数 id 为文档编号字符串，返回布尔值，不抛异常。 */
     function contains(id: string) { return row.expected.includes(id) }
-    const state = !before.length && after.length ? '改善' : before.length && !after.length ? '退化' : after.length ? '均命中' : '均未命中'
+    // 即使仍命中另一篇文档，丢失已命中的任一标签也属于退化。
+    const lost: string[] = []
+    for (const id of before) if (!after.includes(id)) lost.push(id)
+    const state = lost.length ? '退化' : after.length > before.length ? '改善' : after.length ? '均命中' : '均未命中'
     if (change && state !== change) continue
     const candidates: ReactNode[] = []
     for (const [index, id] of row.recalled.entries()) candidates.push(<tr key={id}>
@@ -56,6 +57,8 @@ export function RankingStudy({ data, version, post, train, busy }: Tools) {
         <small>原排 {row.baseline_ms.toFixed(3)} ms · 含精排 {row.reranked_ms.toFixed(3)} ms</small></div>
       <div className="rank-pair"><div className="actions"><small>原排</small>{documents(row.before, row.expected, study.documents)}</div>
         <ArrowRight size={16} /><div className="actions"><small>精排</small>{documents(row.after, row.expected, study.documents)}</div></div>
+      {lost.length > 0 && <small className="error">精排丢失相关文档 {lost.join('、')}</small>}
+      {row.selected && <div className="actions"><small>最终选用</small>{documents(row.selected, row.expected, study.documents)}</div>}
       <details><summary>查看 {row.recalled.length} 条召回候选</summary><div className="table-wrap"><table>
         <thead><tr><th>原排</th><th>编号</th><th>候选内容</th><th className="num">相似度</th><th className="num">精排分</th><th className="num">入选位次</th></tr></thead>
         <tbody>{candidates}</tbody></table></div></details>
@@ -64,14 +67,19 @@ export function RankingStudy({ data, version, post, train, busy }: Tools) {
   return <>
     <section className="panel stack">
       <div className="panel-head"><h2><GitCompareArrows />同一知识快照对照</h2>
-        {train && <form className="actions" onSubmit={execute}><select aria-label="精排模式" name="mode">
-          <option value="cpu">本地 CPU</option><option value="tei">已配置的 TEI 服务</option></select>
-          <button className="primary" disabled={busy}><Play />{busy ? '正在对照…' : '运行精排对照'}</button></form>}</div>
+        <small>{data.product_id}</small></div>
+      {train && <BenchmarkForm {...props} study={study ?? undefined} show={show} />}
       <form className="toolbar" onSubmit={find}><label className="search"><Search /><input aria-label="精排实验编号" value={lookup} onChange={edit} placeholder="按实验编号回看，留空查看最新" maxLength={64} pattern="[A-Za-z0-9_\-]+" /></label>
-        <button>读取实验</button></form>
+        <button disabled={busy}>读取实验</button></form>
       <ReadState {...read} retry={retry} />
       {study ? <>
         <div className="between"><span className="mono">实验 {study.id}</span><small>{when(study.created_at)} · {study.mode.toUpperCase()} · {study.queries} 个问题</small></div>
+        <div className="between"><span className="badge neutral">{study.source === 'custom' ? '自有语料' : study.source === 'synthetic' ? '合成样本' : '来源未记录'}</span>
+          <span>命中率变化 {Number(((study.reranked.hit_rate - study.baseline.hit_rate) * 100).toFixed(2))} 个百分点</span></div>
+        {study.decision ? <div className={'notice between ' + (study.decision.accepted ? 'success' : 'warning')}>
+          <span>{study.decision.reason} · 退化 {study.decision.regressions} 题</span>
+          <strong>选用{study.decision.selected === 'baseline' ? '原始排序' : '联合精排'}</strong></div> :
+          <div className="notice warning">此历史快照没有精排选择记录。</div>}
         <div className="compare-grid">
           <ScoreCard label="原始排序" model={study.encoder} score={study.baseline} k={study.k} />
           <ScoreCard label="联合精排" model={study.reranker} score={study.reranked} k={study.k} />

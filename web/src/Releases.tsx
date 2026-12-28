@@ -1,9 +1,9 @@
 import { useState, type ChangeEvent, type FormEvent, type ReactNode } from 'react'
 import { ArrowRight, GitCompareArrows, History, Mic, PackageCheck, RotateCcw, Send, Text } from 'lucide-react'
 import { ReadState, useRead, when } from './LabFrame'
-import { findItem, runOptions, Safety, stageNames, title, type Deployment, type Run, type Tools } from './LabModel'
+import { findItem, runOptions, Safety, stageNames, title, type Admission, type Deployment, type Run, type Tools } from './LabModel'
 
-type Preview = { model: string, answer: string, deployed: boolean, channel: string, revision: number }
+type Preview = { run_id: string, environment: string, model: string, answer: string, deployed: boolean, channel: string, revision: number }
 type Comparison = { items: { stage: string, model: string, answer: string }[] }
 const actionNames: Record<string, string> = { initial: '初始化', publish: '发布', rollback: '回退' }
 
@@ -47,7 +47,7 @@ function Playground({ post, busy, candidates, preferred }: Tools & { candidates:
       <label className="field">预览版本<select value={model} onChange={change} disabled={busy}>
         <option value="">当前发布版本</option><option value="base">基础模型</option>{runOptions(candidates)}</select></label>
       <label className="field">通道<select name="channel" disabled={busy}><option value="text">文本</option><option value="voice">语音文案</option></select></label>
-      <label className="field full">用户问题<input name="question" maxLength={1000} required disabled={busy} placeholder="例如，服务包里有几份指南？" /></label>
+      <label className="field full">用户问题<input name="question" maxLength={1000} required disabled={busy} placeholder="填写待验证的脱敏问题" /></label>
       <label className="field full">已批准事实<textarea name="fact" maxLength={1000} required rows={2} disabled={busy} placeholder="输入本次已核准的说明，不含价格或个人信息" /></label>
     </div>
     <div className="form-actions">
@@ -55,7 +55,7 @@ function Playground({ post, busy, candidates, preferred }: Tools & { candidates:
       {compareRun && <button disabled={busy} type="submit" value="compare"><GitCompareArrows />三版对照 · {compareRun.id.slice(0, 8)}</button>}</div>
     {preview && <div className="inset stack" role="status"><div className="between">
       <strong>{preview.channel === 'text' ? '文本回复' : '语音文案'}</strong><span className="badge info">{preview.deployed ? '发布版本 R' + preview.revision : '候选版本'}</span></div>
-      <p className="prose">{preview.answer}</p><small className="mono">{preview.model}</small></div>}
+      <p className="prose">{preview.answer}</p><small className="mono">{preview.model} · {preview.environment} · {preview.run_id}</small></div>}
     {variants.length > 0 && <div className="grid-3" role="status">{variants}</div>}
   </form>
 }
@@ -65,6 +65,9 @@ export function Releases(props: Tools) {
   const { data, runId, post, busy, review, version, refresh } = props
   const [target, setTarget] = useState('')
   const [action, setAction] = useState('')
+  const [study, setStudy] = useState('')
+  const [studyDraft, setStudyDraft] = useState('')
+  const [ticket, setTicket] = useState(0)
   const deployed = useRead<Deployment>('/api/deployment', version)
   // 历史版本被隔离后读取在线模型会失败，用独立工作台中的修订号仅允许审核员恢复基础模型。
   const recovery = Boolean(deployed.error && !deployed.data && data.deployment.run_id !== 'base')
@@ -81,6 +84,24 @@ export function Releases(props: Tools) {
   const preferred = findItem(dpo, runId) ?? dpo[0]
   const chosen = recovery ? 'base' : target || findItem(options, runId)?.id || options[0]?.id || (active?.run_id !== 'base' ? 'base' : '')
   const destination = action === 'rollback' ? active?.previous_id : chosen
+  // 回退必须复核上一修订绑定的精排凭证，不能把最近一次无关的实验套到旧版本上。
+  let rollbackStudy: string | null | undefined
+  for (const previous of data.history) {
+    if (active && previous.revision === active.revision - 1 && previous.run_id === active.previous_id) rollbackStudy = previous.study_id
+  }
+  const evidence = action === 'rollback' ? rollbackStudy : study
+  const checkId = review && active && destination && destination !== 'base' ? destination : ''
+  const check = useRead<Admission>(checkId ? '/api/runs/' + encodeURIComponent(checkId) + '/admission' +
+    (evidence ? '?study_id=' + encodeURIComponent(evidence) : '') : '', version + ticket)
+  const allowed = destination === 'base' || (check.data?.allowed === true && (action === 'rollback' || studyDraft.trim() === study))
+  /** 修改精排证据时立即阻断旧判定复用。参数 event 为输入事件，无返回值，不抛异常。 */
+  function editStudy(event: ChangeEvent<HTMLInputElement>) { setStudyDraft(event.target.value); setAction('') }
+  /** 重新查询准入并排除旧确认状态。参数 event 为可选表单事件，无返回值，不抛异常。 */
+  function verify(event?: FormEvent<HTMLFormElement>) {
+    event?.preventDefault()
+    setStudy(studyDraft.trim())
+    setTicket(ticket + 1)
+  }
   /** 选择待发布产物。参数 event 为下拉框变更事件，无返回值，不抛异常。 */
   function choose(event: ChangeEvent<HTMLSelectElement>) { setTarget(event.target.value); setAction('') }
   /** 进入发布确认。无参数，无返回值，不抛异常。 */
@@ -91,13 +112,13 @@ export function Releases(props: Tools) {
   function cancel() { setAction('') }
   /** 携带读取时的修订号提交，不自动覆盖并发修改。无参数，无返回值，冲突由工作区提示刷新。 */
   function execute() {
-    if (!active || !destination || !action) return
+    if (!active || !destination || !action || !allowed) return
     if (action === 'rollback') void post('/api/deployments/rollback', { revision: active.revision }, '已回退，正在核对发布版本。')
-    else void post('/api/deployments', { run_id: chosen, revision: active.revision }, '新版本已发布。')
+    else void post('/api/deployments', { run_id: chosen, revision: active.revision, study_id: chosen === 'base' ? undefined : check.data?.study_id ?? undefined }, '新版本已发布。')
   }
   const history: ReactNode[] = []
   for (const item of data.history) history.push(<li key={item.revision} className={item.revision === active?.revision ? 'active' : ''}>
-    <div><strong>R{item.revision} · {actionNames[item.action] ?? item.action}</strong><p className="mono">{item.model}</p></div>
+    <div><strong>R{item.revision} · {actionNames[item.action] ?? item.action}</strong><p className="mono">{item.model}</p>{item.study_id && <small>精排实验 {item.study_id}</small>}</div>
     <div className="actions"><small>{item.created_at && when(item.created_at)}</small><Safety passed={item.safety_passed} /></div>
   </li>)
   return <>
@@ -107,15 +128,28 @@ export function Releases(props: Tools) {
       <div className="between"><strong className="mono">{active.model}</strong><div className="actions">
         {active.channels.includes('text') && <span className="badge info"><Text />文本</span>}
         {active.channels.includes('voice') && <span className="badge info"><Mic />语音</span>}</div></div>
+      {active.study_id && <small>已绑定精排实验 <span className="mono">{active.study_id}</span></small>}
       {review ? <><div className="toolbar"><select aria-label="发布候选版本" value={chosen} onChange={choose} disabled={busy || Boolean(action)}>
         {!chosen && <option value="">暂无可发布产物</option>}
         {active.run_id !== 'base' && <option value="base">基础模型</option>}{runOptions(options)}</select>
-        <button className="primary" onClick={publish} disabled={busy || !chosen || Boolean(action)}>发布版本</button>
+        <button className="primary" onClick={publish} disabled={busy || !chosen || !allowed || Boolean(action)}>发布版本</button>
         <button onClick={rollback} disabled={busy || !active.previous_id || Boolean(action)}><RotateCcw />回退上一版</button></div>
+        {checkId && <section className="inset stack">
+          <div className="between"><h3>版本准入</h3><small className="mono">{checkId}</small></div>
+          {action !== 'rollback' && <form className="toolbar" onSubmit={verify}>
+            <label className="field">绑定精排实验<input value={studyDraft} onChange={editStudy} placeholder="留空按环境默认准入策略复核" maxLength={64} pattern="[A-Za-z0-9_\-]+" disabled={busy || Boolean(action)} /></label>
+            <button disabled={busy || Boolean(action)}>复核准入</button>
+          </form>}
+          <ReadState {...check} retry={verify} />
+          {studyDraft.trim() !== study && action !== 'rollback' ? <small>实验编号已变化，等待复核。</small> :
+            check.data && <div className={'notice ' + (check.data.allowed ? 'success' : 'warning')}>
+              <div><strong>{check.data.strict ? '严格准入' : '演练准入'} · {check.data.allowed ? '通过' : '未通过'}</strong>
+                <p>{check.data.reasons.join(' · ')}</p><small>精排实验 {check.data.study_id ?? '未绑定'}</small></div></div>}
+        </section>}
         {action && destination && <div className="notice warning between">
           <span>R{active.revision} <ArrowRight size={16} /> {nameFor(eligible, destination)}</span>
           <div className="actions"><button onClick={cancel} disabled={busy}>取消</button>
-            <button className="primary" onClick={execute} disabled={busy}>{action === 'rollback' ? '确认回退' : '确认发布'}</button></div>
+            <button className="primary" onClick={execute} disabled={busy || !allowed}>{action === 'rollback' ? '确认回退' : '确认发布'}</button></div>
         </div>}</> : <small>仅审核员及管理员可切换版本。</small>}
     </section>}
     <Playground {...props} candidates={eligible} preferred={preferred} />

@@ -83,7 +83,7 @@ export function LabFrame({ user, page, pages, select, refresh, children, actions
         <div className="breadcrumb"><span>模型训练与对齐</span><ChevronRight /><strong>{page.name}</strong></div>
         <div className="top-actions">
           <span className="badge info">{mode}</span>
-          <span className="frame-shop"><Store size={16} />{user.shop_id === 'shop-a' ? 'A 店' : user.shop_id === 'shop-b' ? 'B 店' : user.shop_id}</span>
+          <span className="frame-shop"><Store size={16} />{user.shop_id}</span>
           <button className="icon-btn" onClick={refresh} title="刷新数据" aria-label="刷新数据"><RefreshCw /></button>
         </div>
       </header>
@@ -113,19 +113,27 @@ export function useRead<T>(path: string, version: number) {
   const [state, setState] = useState<State<T>>()
   /** 启动一次读取。无参数，返回取消本次读取的函数或空值，不抛异常。 */
   function read() {
-    if (!path) return
+    if (!path) { setState(undefined); return }
     const controller = new AbortController()
+    /** 终止无响应的快照读取。无参数、无返回值，不抛异常。 */
+    function timeout() {
+      controller.abort()
+      setState({ path, version, error: '读取超时，请确认服务可用后重试。' })
+    }
+    const timer = window.setTimeout(timeout, 45000)
     /** 仅接收当前视图的数据。参数 data 为泛型响应 T，无返回值，不抛异常。 */
     function received(data: T) {
+      window.clearTimeout(timer)
       if (!controller.signal.aborted) setState({ path, version, data })
     }
     /** 记录请求异常。参数 reason 为未知异常，无返回值，不抛异常。 */
     function failed(reason: unknown) {
+      window.clearTimeout(timer)
       if (!controller.signal.aborted) setState({ path, version, error: explain(reason) })
     }
     void api<T>(path, { signal: controller.signal }).then(received, failed)
     /** 中止已离开的查询。无参数，无返回值，不抛异常。 */
-    return function cancel() { controller.abort() }
+    return function cancel() { window.clearTimeout(timer); controller.abort() }
   }
   useEffect(read, [path, version])
   // 目标切换的首次渲染早于副作用，必须同步遮蔽上一个目标的结果。

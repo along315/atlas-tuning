@@ -21,6 +21,7 @@ _prefixes = (
 )
 # 真实推理测试必须同时显式启用且仅使用回环地址。其余部署设置全部隔离。
 _live = os.getenv("ATLAS_LLM_LIVE") == "1"
+_runtime_live = os.getenv("ATLAS_RUNTIME_LIVE") == "1"
 _host = os.getenv("OLLAMA_HOST", "")
 for key in tuple(os.environ):
     if key.upper().startswith(_prefixes) or key.upper() in {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"}:
@@ -28,6 +29,9 @@ for key in tuple(os.environ):
 # 绝不采用开发者已有的 DATABASE_URL，避免清理操作落到现有数据库。
 if _live and _host in {"http://127.0.0.1:11544", "http://127.0.0.1:11434"}:
     os.environ.update(ATLAS_LLM_LIVE="1", OLLAMA_HOST=_host)
+# 动态自检单独开关，不沿用外部 AppKey。只将核准的本机地址交还测试。
+if _runtime_live and _host in {"http://127.0.0.1:11544", "http://127.0.0.1:11434"}:
+    os.environ.update(ATLAS_RUNTIME_LIVE="1", OLLAMA_HOST=_host)
 os.environ["ATLAS_ENV"] = "test"
 os.environ["ATLAS_LLM_MODE"] = "offline"
 os.environ["HF_HUB_OFFLINE"] = "1"

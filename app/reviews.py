@@ -9,6 +9,7 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from .adapter_assets import BASE_ALIAS, BASE_NAME
 from .alignment_store import Ballot, Run, load_model, now, owned, uid
 from .core import Actor, audit
 from .corpus import fingerprint
@@ -30,11 +31,15 @@ def compare(session: Session, shop: str, run: Run, question: str, fact: str) -> 
     if run.shop_id != shop or run.stage != "dpo" or not run.parent_id:
         raise HTTPException(409, "三版对照需使用已完成的 DPO 作业")
     parent = owned(session, Run, shop, run.parent_id)
-    if parent.dataset_id != run.dataset_id or parent.stage != "sft" or parent.digest != run.digest:
+    if (parent.dataset_id != run.dataset_id or parent.stage != "sft" or parent.digest != run.digest
+            or parent.backend != run.backend):
         raise HTTPException(409, "对齐作业与父版本的数据快照不一致")
     result = []
     for stage, key in (("base", "base"), ("sft", run.parent_id), ("dpo", run.id)):
-        model, weights = load_model(session, shop, key)
+        if stage == "base" and run.backend == "llamafactory":
+            model, weights = BASE_NAME, {"alias": BASE_ALIAS}
+        else:
+            model, weights = load_model(session, shop, key)
         result.append({"stage": stage, "answer": render(weights, question, fact), "model": model})
     return result
 
@@ -109,6 +114,8 @@ def score(session: Session, me: Actor, ballot_id: str, scores: dict[str, int]) -
     vote = owned(session, Ballot, me.shop_id, ballot_id)
     if vote.reviewer != me.user_id:
         raise HTTPException(404, "当前账号没有对应题卡")
+    run = owned(session, Run, me.shop_id, vote.run_id)
+    checked_snapshot(session, me, run.dataset_id)
     if set(scores) != {v["id"] for v in vote.variants} or len(scores) != 3:
         raise HTTPException(422, "需要为本题的三个不同选项各评分一次")
     changed = session.execute(update(Ballot).where(

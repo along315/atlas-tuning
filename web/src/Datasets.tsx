@@ -58,6 +58,9 @@ function Recipes({ data, path, version, refresh, train }: Tools & { path: string
 /** 提供数据快照导入、拆分核查与来源追溯。参数 props 为 Tools 对象，返回数据准备工作区，接口异常由通用状态处理。 */
 export function Datasets(props: Tools) {
   const { data, train, busy, post, datasetId, chooseDataset, version, refresh, go } = props
+  const [source, setSource] = useState(data.demo_enabled ? 'synthetic' : 'p02')
+  /** 切换导入来源，只有工坊已审核数据可选择交换格式。参数 event 为选择事件，无返回值，不抛异常。 */
+  function switchSource(event: ChangeEvent<HTMLSelectElement>) { setSource(event.target.value) }
   const [split, setSplit] = useState('')
   const [search, setSearch] = useState('')
   const dataset = findItem(data.datasets, datasetId) ?? data.datasets[0]
@@ -94,7 +97,8 @@ export function Datasets(props: Tools) {
   for (const [key, amount] of Object.entries(dataset?.reasons ?? {})) reasons.push(<span className="tag" key={key}>{key} · {amount}</span>)
   return <>
     {train && <form className="panel import-form" onSubmit={create}>
-      <label className="field">样本来源<select name="source">{data.demo_enabled && <option value="synthetic">本店合成对话</option>}<option value="p02">对话数据工坊 · 已批准版本 · {data.product_id}</option></select></label>
+      <label className="field">样本来源<select name="source" value={source} onChange={switchSource} disabled={busy}>{data.demo_enabled && <option value="synthetic">本店合成对话</option>}<option value="p02">对话数据工坊 · 已批准版本 · {data.product_id}</option></select></label>
+      {source === 'p02' && <label className="field">批准格式<select name="format"><option value="sharegpt">ShareGPT</option><option value="openai">OpenAI</option></select></label>}
       <label className="field">快照名称<input name="name" placeholder="输入可辨识的数据集名称" required maxLength={80} /></label>
       <button className="primary" disabled={busy}><Database />{busy ? '正在创建…' : '创建快照'}</button>
     </form>}

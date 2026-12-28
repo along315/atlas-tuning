@@ -12,7 +12,7 @@ import './atlas.css'
 import './product.css'
 
 const pages: Page[] = [
-  { name: '训练实验', icon: FlaskConical, description: '在本地 CPU 训练表达风格分类器，跟踪监督微调与偏好对齐的损失变化。' },
+  { name: '训练实验', icon: FlaskConical, description: '选择 CPU 风格对照或本地 LLaMA-Factory 队列，核对两阶段训练结果与产物。' },
   { name: '数据准备', icon: Database, description: '核对批准来源与敏感扫描结果，按会话和近重复组隔离训练、验证与盲测数据。' },
   { name: '知识精排', icon: ListOrdered, description: '使用相同的问题、知识快照和最终条数，比较精排前后的命中与耗时。' },
   { name: '匿名盲评', icon: Scale, description: '用同一套五分量表分别评价三个匿名回答，查阅独立评分与分歧。' },
@@ -55,6 +55,8 @@ export default function Product({ user }: { user: User }) {
   function go(next: number) {
     if (lock.current) return
     dismiss()
+    // 精排、审批和其他评审的写入均可能发生在离开页面期间，跨页重新读取快照。
+    if (next !== index) setVersion(version + 1)
     setIndex(next)
     window.scrollTo(0, 0)
   }
@@ -88,6 +90,7 @@ export default function Product({ user }: { user: User }) {
           }
           if ('status' in result && result.status === 'failed') { failed = true; detail = '训练未成功，请查看本次实验日志。' }
         }
+        if (result && typeof result === 'object' && 'status' in result && result.status === 'queued') detail = '已排队，等待本地工作进程领取。'
         setNotice({ message: detail, error: failed })
         setVersion(version + 1)
         window.scrollTo(0, 0)
@@ -101,7 +104,7 @@ export default function Product({ user }: { user: User }) {
     }
   }
   const tools: Omit<Tools, 'data'> = { train, review, busy, version, post, refresh, proof, runId, chooseRun, datasetId, chooseDataset, go }
-  const mode = index === 2 && overview.data?.ranking?.mode === 'tei' ? 'TEI 精排' : '本地 CPU'
+  const mode = overview.data?.demo_enabled ? '演练环境' : overview.data ? '本店工作区' : '正在读取'
   return <LabFrame user={user} page={pages[index]} pages={pages} select={select} refresh={refresh} mode={mode}>
     {!allowed && <div className="notice warning">当前账号无实验权限，请使用运营、审核或管理员账号。</div>}
     {notice && <div className={'notice between frame-flash ' + (notice.error ? 'danger' : 'success')} role={notice.error ? 'alert' : 'status'}>

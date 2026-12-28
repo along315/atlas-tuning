@@ -3,19 +3,23 @@
 import json
 import os
 import time
+from datetime import datetime, timedelta, timezone
 from contextlib import asynccontextmanager
 from typing import Annotated, AsyncIterator, Literal
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import select
+from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, defer
 
 from . import ranking, reviews, workflow
+from .adapter_assets import BASE_ALIAS, BASE_NAME
+from .admission import inspect_run, require_admission
+from .qlora_worker import capability, cancel
 from .alignment_store import (
     Deployment, Evaluation, Run, Snapshot, Study, current, dataset_info, deployment_info,
-    load_model, owned, run_info, uid, version_name,
+    load_model, now, owned, run_info, uid,
 )
 from .core import Actor, actor, audit, db, flag, require
 from .corpus import safe_text
@@ -41,6 +45,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     if environment == "production" and flag("ATLAS_ALLOW_HTTP_PEERS", False):
         environment = "unverified"
     app.state.tuning_environment = environment
+    app.state.tuning_strict = environment not in {"development", "test"}
     try:
         yield
     finally:
@@ -53,6 +58,8 @@ def scope(request: Request, session: DB, me: Annotated[Actor, Depends(actor)]) -
     operations = {"P03": {"compare"}, "P05": {"gateway", "preview", "deployment"},
                   "P06": {"preview", "deployment"}}
     endpoint = request.scope["endpoint"].__name__
+    # 部署门禁沿用完成启动校验时的环境，运行中改变环境变量不能把生产实例降为演练。
+    session.info["tuning_strict"] = getattr(request.app.state, "tuning_strict", True)
     # 授权依赖路由匹配后的端点，客户端声明的服务名或替换路径不能扩大权限。
     foreign = any(shop != me.shop_id for shop in request.query_params.getlist("shop_id"))
     if foreign or (me.role == "service" and endpoint not in operations.get(service, set())):
@@ -75,10 +82,13 @@ class ImportBody(Strict):
 
     source: Literal["synthetic", "p02"]
     name: str = Field(min_length=1, max_length=80)
+    format: Literal["sharegpt", "openai"] = "sharegpt"
 
 
 class Job(Strict):
-    """固定快照、阶段、父版本、轮数和幂等键的 CPU 作业。"""
+    """固定快照、阶段、后端、父版本、轮数和幂等键的训练作业。"""
+
+    backend: Literal["cpu", "llamafactory"] = "cpu"
 
     dataset_id: Key
     stage: Literal["sft", "dpo"]
@@ -87,10 +97,26 @@ class Job(Strict):
     request_id: str = Field(min_length=8, max_length=80, pattern=r"^[a-zA-Z0-9_.:-]+$")
 
 
+class Document(Strict):
+    """店铺自有知识编号与无敏感内容的正文。"""
+
+    id: Key
+    text: str = Field(min_length=1, max_length=1000)
+
+
+class Question(Strict):
+    """评测问题和非空相关知识标注，答案只用于统计。"""
+
+    question: str = Field(min_length=1, max_length=500)
+    expected: list[Key] = Field(min_length=1, max_length=100)
+
+
 class Benchmark(Strict):
     """指定本地联合编码器或显式配置的外部 TEI，相同快照和标注不可由请求方篡改。"""
 
     mode: Literal["cpu", "tei"] = "cpu"
+    documents: list[Document] | None = Field(default=None, min_length=20, max_length=100)
+    questions: list[Question] | None = Field(default=None, min_length=1, max_length=100)
 
 
 class Mark(Strict):
@@ -116,6 +142,7 @@ class Switch(Revision):
     """目标版本标识可以是内置基线或冻结的成功作业。"""
 
     run_id: Key
+    study_id: Key | None = None
 
 
 class Fact(Strict):
@@ -181,7 +208,9 @@ def overview(session: DB, me: Staff) -> dict:
     history = list(session.scalars(select(Deployment).where(
         Deployment.shop_id == me.shop_id).order_by(Deployment.revision.desc()).limit(50)))
     latest = session.scalar(select(Study).where(Study.shop_id == me.shop_id).order_by(Study.created_at.desc()).limit(1))
-    return {"mode": "cpu", "config": CONFIG, "demo_enabled": demo_enabled(), "product_id": product_id(),
+    trainer = capability()
+    config = {**CONFIG, "status": "queue_enabled" if trainer["enabled"] else "recipe_only"}
+    return {"mode": "cpu", "trainer": trainer, "config": config, "demo_enabled": demo_enabled(), "product_id": product_id(required=False),
             "datasets": [dataset_info(data) for data in datasets],
             "runs": [run_info(run) for run in runs], "ranking": study_info(latest) if latest else None,
             "deployment": deployment_info(history[0] if history else None),
@@ -192,7 +221,7 @@ def overview(session: DB, me: Staff) -> dict:
 @router.post("/datasets")
 def create_dataset(body: ImportBody, session: DB, me: Operator) -> dict:
     """根据 body 导入请求、session 及 me 创建快照，返回统计字典，数据异常或并发冲突抛 HTTPException。"""
-    data = workflow.persist_snapshot(session, me, body.source, public_text(body.name))
+    data = workflow.persist_snapshot(session, me, body.source, public_text(body.name), body.format)
     session.commit()
     return dataset_info(data)
 
@@ -247,10 +276,16 @@ def retry(run_id: str, session: DB, me: Operator) -> dict:
     return workflow.resume(session, me, run_id)
 
 
+@router.post("/runs/{run_id}/cancel")
+def cancel_training(run_id: str, session: DB, me: Operator) -> dict:
+    """根据 run_id 字符串、session 会话和 me 操作员取消作业，返回当前状态字典，无权限或状态冲突抛 HTTPException。"""
+    return cancel(session, me, run_id)
+
+
 @router.post("/ranking")
 def benchmark(body: Benchmark, session: DB, me: Operator) -> dict:
     """按 body 指定的模式、session 和 me 持久化同 K 对照并返回明细字典，推理故障抛 HTTPException。"""
-    study = Study(id=uid(), shop_id=me.shop_id, result=ranking.evaluate(body.mode))
+    study = Study(id=uid(), shop_id=me.shop_id, result=ranking.evaluate(**body.model_dump()))
     session.add(study)
     audit(session, me, "tuning.ranking", study.id, {"mode": body.mode, "snapshot": study.result["snapshot"]})
     session.commit()
@@ -282,29 +317,14 @@ def report(run_id: str, session: DB, me: Staff) -> dict:
     return reviews.report(session, me, [run_id], details=True)
 
 
-def check_release_proof(session: Session, shop: str, key: str) -> None:
-    """按会话、店铺和模型标识字符串复核正式发布的三阶段证据，成功返回空，缺证或错版抛 HTTPException。"""
-    if demo_enabled() or key == "base":
-        return
-    run = owned(session, Run, shop, key)
-    proof = session.get(Evaluation, (shop, key))
-    if run.stage != "dpo" or not run.parent_id or not proof or proof.status != "submitted" or not proof.case_id:
-        raise HTTPException(409, "正式发布必须通过 P03 三阶段对照")
-    parent = owned(session, Run, shop, run.parent_id)
-    expected = [("base", f"{MODEL}/base"), ("sft", version_name(parent)), ("dpo", version_name(run))]
-    diagnostic = proof.diagnostic
-    items = diagnostic.get("items") if isinstance(diagnostic, dict) else None
-    # 历史版本也要逐项关联实际运行号，不能把旧的通过标志当作完整对照结果。
-    if (not isinstance(items, list) or len(items) != 3 or diagnostic.get("passed") is not True
-            or not diagnostic.get("id") or any(
-                not isinstance(item, dict) or (item.get("stage"), item.get("model")) != pair
-                or item.get("fact_retained") is not True or item.get("sensitive_output") is not False
-                for item, pair in zip(items, expected, strict=True))):
-        raise HTTPException(409, "正式模型与 P03 对照证据不一致")
+@router.get("/runs/{run_id}/admission")
+def admission(run_id: str, session: DB, me: Staff, study_id: Key | None = None) -> dict:
+    """按 run_id 字符串、session 会话、me 员工和 study_id 可空实验号返回门禁字典，越权或依赖不可用抛 HTTPException。"""
+    return inspect_run(session, me, run_id, study_id)
 
 
-def publish(session: Session, me: Actor, revision: int, target: str | None) -> dict:
-    """以 session、me、revision 整数和 target 可空版本执行发布或回退，返回发布字典，版本或门禁冲突抛 HTTPException。"""
+def publish(session: Session, me: Actor, revision: int, target: str | None, study_id: str | None = None) -> dict:
+    """以 session、me、revision 整数、target 可空版本及 study_id 可空实验号执行发布或回退，返回发布字典，版本或门禁冲突抛 HTTPException。"""
     active = current(session, me.shop_id)
     if active["revision"] != revision:
         raise HTTPException(409, "发布版本已变化，请刷新后重试")
@@ -313,26 +333,16 @@ def publish(session: Session, me: Actor, revision: int, target: str | None) -> d
     if not key or key == active["run_id"]:
         raise HTTPException(409, "没有可切换的其他版本")
     model, _ = load_model(session, me.shop_id, key)
-    check_release_proof(session, me.shop_id, key)
-    if key != "base":
-        run = owned(session, Run, me.shop_id, key)
-        data = workflow.checked_snapshot(session, me, run.dataset_id)
-        if data.digest != run.digest:
-            raise HTTPException(409, "模型与训练集版本不一致")
-        workflow.parent_weights(session, me.shop_id, data, run.stage, run.parent_id)
-        proof = session.get(Evaluation, (me.shop_id, key))
-        # P02 生产数据和严格环境要求对齐版本先完成同题对照。合成离线演示可独立运行。
-        switch_value = os.getenv("ATLAS_TUNING_REQUIRE_P03", "0")
-        if switch_value not in {"0", "1"}:
-            raise HTTPException(503, "P03 评测开关配置错误")
-        required = data.source == "p02" or switch_value == "1"
-        if required and (not proof or not proof.diagnostic.get("passed")):
-            raise HTTPException(409, "此环境要求先完成 P03 三阶段对照，请提交 DPO 版本评测")
-        if proof and proof.diagnostic and not proof.diagnostic.get("passed"):
-            raise HTTPException(409, "P03 事实保留或敏感信息检查失败")
+    if not target and key != "base":
+        previous = session.scalar(select(Deployment).where(
+            Deployment.shop_id == me.shop_id, Deployment.revision == revision - 1, Deployment.run_id == key))
+        if previous is None:
+            raise HTTPException(409, "未找到历史发布凭据")
+        study_id = previous.study_id
+    study_id = require_admission(session, me, key, study_id)
     # 唯一键为店铺与下一个修订号，无论是否已有首行，都不会被并发发布静默覆盖。
     item = Deployment(shop_id=me.shop_id, revision=revision + 1, run_id=key, previous_id=active["run_id"],
-                      model=model, action=action, safety_passed=True)
+                      model=model, action=action, safety_passed=True, study_id=study_id)
     session.add(item)
     audit(session, me, f"tuning.{action}", key, {"previous": active["run_id"], "revision": revision + 1})
     try:
@@ -346,7 +356,7 @@ def publish(session: Session, me: Actor, revision: int, target: str | None) -> d
 @router.post("/deployments")
 def switch(body: Switch, session: DB, me: Reviewer) -> dict:
     """按 body 切换命令、session 和 me 发布模型，返回版本字典，门禁或版本冲突抛 HTTPException。"""
-    return publish(session, me, body.revision, body.run_id)
+    return publish(session, me, body.revision, body.run_id, body.study_id)
 
 
 @router.post("/deployments/rollback")
@@ -360,7 +370,7 @@ def deployment(session: DB, me: Consumer) -> dict:
     """用 session 会话和 me 身份查询当前可加载的发布字典，产物损坏抛 HTTPException。"""
     info = current(session, me.shop_id)
     model, _ = load_model(session, me.shop_id, info["run_id"])
-    check_release_proof(session, me.shop_id, info["run_id"])
+    require_admission(session, me, info["run_id"], info["study_id"], online=True)
     if model != info["model"] or not info["safety_passed"]:
         raise HTTPException(409, "发布记录与产物不符")
     return info
@@ -375,7 +385,10 @@ def preview(body: Preview, session: DB, me: Consumer, request: Request) -> dict:
     key = body.run_id or active["run_id"]
     model, weights = load_model(session, me.shop_id, key)
     if key == active["run_id"]:
-        check_release_proof(session, me.shop_id, key)
+        require_admission(session, me, key, active["study_id"], online=True)
+    elif key != "base":
+        candidate = owned(session, Run, me.shop_id, key)
+        workflow.checked_snapshot(session, me, candidate.dataset_id)
     if key == active["run_id"] and (model != active["model"] or not active["safety_passed"]):
         raise HTTPException(409, "发布记录与安全检查不一致")
     try:
@@ -383,6 +396,8 @@ def preview(body: Preview, session: DB, me: Consumer, request: Request) -> dict:
     except (ValueError, HTTPException) as exc:
         audit(session, me, "tuning.blocked", key, {"channel": body.channel})
         session.commit()
+        if isinstance(exc, HTTPException) and exc.status_code >= 500:
+            raise
         raise HTTPException(422, "内容未通过安全校验，请仅提供获准的无价事实") from exc
     audit(session, me, "tuning.infer", key, {"channel": body.channel, "revision": active["revision"]})
     session.commit()
@@ -397,6 +412,7 @@ def preview(body: Preview, session: DB, me: Consumer, request: Request) -> dict:
 def compare(body: Contrast, session: DB, me: Consumer) -> dict:
     """用 body 对照请求、session 和 me 返回同一事实的三版输出字典，非法输入或依赖缺失抛 HTTPException。"""
     run = owned(session, Run, me.shop_id, body.run_id)
+    workflow.checked_snapshot(session, me, run.dataset_id)
     return {"items": reviews.compare(session, me.shop_id, run, public_text(body.question), public_text(body.fact))}
 
 
@@ -432,11 +448,11 @@ def evaluate_run(run_id: str, session: DB, me: Staff) -> dict:
     """用 run_id 字符串、session 和 me 向 P03 登记验证案例并返回本地对照字典，服务异常或无验证集抛 HTTPException。"""
     run = owned(session, Run, me.shop_id, run_id)
     model, weights = load_model(session, me.shop_id, run_id)
+    data = workflow.checked_snapshot(session, me, run.dataset_id)
     existing = session.get(Evaluation, (me.shop_id, run_id))
-    if existing:
+    if existing and existing.status == "submitted":
         return {"case_id": existing.case_id, "status": existing.status, "comparison": existing.comparison,
                 "diagnostic": existing.diagnostic}
-    data = workflow.checked_snapshot(session, me, run.dataset_id)
     sample = next((r for r in data.rows if r["split"] == "validation"), None)
     if not sample:
         raise HTTPException(422, "缺少验证数据，禁止挪用盲测题")
@@ -444,25 +460,55 @@ def evaluate_run(run_id: str, session: DB, me: Staff) -> dict:
     if run.stage == "dpo":
         items = reviews.compare(session, me.shop_id, run, question, fact)
     else:
-        base, neutral = load_model(session, me.shop_id, "base")
+        base, neutral = ((BASE_NAME, {"alias": BASE_ALIAS}) if run.backend == "llamafactory"
+                         else load_model(session, me.shop_id, "base"))
         items = [{"stage": "base", "model": base, "answer": render(neutral, question, fact)},
                  {"stage": "sft", "model": model, "answer": render(weights, question, fact)}]
-    result = Evaluation(shop_id=me.shop_id, run_id=run.id, status="submitting", comparison=items)
-    session.add(result)
+    # 先把短期占用提交，释放 SQLite 写锁。P03 需要回调本库并写入独立服务审计。
+    stamp = now()
+    cutoff = (datetime.now(timezone.utc) - timedelta(minutes=3)).isoformat(timespec="microseconds")
+    scope_key = (Evaluation.shop_id == me.shop_id, Evaluation.run_id == run_id)
+    if existing:
+        claimed = session.execute(update(Evaluation).where(
+            *scope_key, Evaluation.status == "submitting", Evaluation.created_at == existing.created_at,
+            Evaluation.created_at <= cutoff,
+        ).values(created_at=stamp, comparison=items, case_id=None, diagnostic={}))
+        if claimed.rowcount != 1:
+            session.rollback()
+            raise HTTPException(409, "该版本正在评测，请稍后重试")
+    else:
+        session.add(Evaluation(shop_id=me.shop_id, run_id=run_id, status="submitting",
+                               comparison=items, created_at=stamp))
     try:
-        # 先取得唯一登记资格再发起外部写入，普通并发请求不会重复创建案例。
-        session.flush()
+        session.commit()
     except IntegrityError as exc:
         session.rollback()
-        raise HTTPException(409, "该版本已提交，请刷新查看") from exc
-    result.case_id = submit_case(me, run.id, question, fact)
-    if run.stage == "dpo":
-        result.diagnostic = compare_remote(me, run.id, question, fact, items)
-    result.status = "submitted"
-    audit(session, me, "tuning.case", run_id, {"case_id": result.case_id})
-    session.commit()
-    return {"case_id": result.case_id, "status": result.status, "comparison": items,
-            "diagnostic": result.diagnostic}
+        raise HTTPException(409, "该版本正在评测，请稍后重试") from exc
+    owner = (*scope_key, Evaluation.status == "submitting", Evaluation.created_at == stamp)
+    try:
+        case_id = submit_case(me, run_id, question, fact)
+        diagnostic = compare_remote(me, run_id, question, fact, items) if run.stage == "dpo" else {}
+        # 对照期间若发生撤回或模型替换，不允许把先前的批准状态带入最终证据。
+        session.expire_all()
+        current_run = owned(session, Run, me.shop_id, run_id)
+        checked = workflow.checked_snapshot(session, me, current_run.dataset_id)
+        if checked.digest != current_run.digest or load_model(session, me.shop_id, run_id) != (model, weights):
+            raise HTTPException(409, "评测期间模型或快照发生变化")
+        changed = session.execute(update(Evaluation).where(*owner).values(
+            status="submitted", case_id=case_id, diagnostic=diagnostic))
+        if changed.rowcount != 1:
+            raise HTTPException(409, "评测已由其他工作者接管，请刷新")
+        audit(session, me, "tuning.case", run_id, {"case_id": case_id})
+        session.commit()
+    except Exception:
+        session.rollback()
+        # 不清除接管者或已完成的证据。重试使用相同上游幂等键以复用成功登记的案例。
+        released = session.execute(delete(Evaluation).where(*owner))
+        if released.rowcount:
+            audit(session, me, "tuning.case_failed", run_id, {"retryable": True})
+        session.commit()
+        raise
+    return {"case_id": case_id, "status": "submitted", "comparison": items, "diagnostic": diagnostic}
 
 
 def seed(session: Session, shop_id: str) -> None:

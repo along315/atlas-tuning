@@ -13,6 +13,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
@@ -20,7 +21,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic_core import SchemaError, SchemaValidator
 
-__all__ = ["ModelError", "complete", "mode"]
+__all__ = ["ModelError", "complete", "mode", "model_for"]
 _SLOT = threading.BoundedSemaphore(1)
 _HTTP_WORKER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="atlas-model")
 _REQUEST_LIMIT = 128 * 1024
@@ -28,6 +29,9 @@ _RESPONSE_LIMIT = 512 * 1024
 _NAME = r"^[A-Za-z0-9_-]{1,64}$"
 _ID = r"^[A-Za-z0-9_-]{1,128}$"
 _MODEL = r"[a-zA-Z0-9][a-zA-Z0-9._/-]{0,126}(?::[a-zA-Z0-9._-]{1,64})?"
+# 旧业务使用场景名调用单个部署，保留这些入口。多模型部署必须显式列出实际提供的路由。
+_SINGLE_MODEL_ALIASES = frozenset({"atlas-auto", "atlas-lite", "atlas-pro", "asset-summary", "clip-highlights",
+                                   "local", "local-extractive", "local-brief", "baseline"})
 _Name = Annotated[str, Field(pattern=_NAME)]
 _Budget = Annotated[int, Field(ge=1, le=32768)]
 _INVALID = (ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError, RecursionError, SchemaError)
@@ -121,6 +125,50 @@ def _load(raw: str | bytes) -> dict:
     return obj
 
 
+def _production() -> bool:
+    """核对部署环境，无参数，返回是否为生产环境的 bool，无业务异常。"""
+    return os.getenv("ATLAS_ENV", "").strip().lower() == "production"
+
+
+def _valid_model(name: object) -> bool:
+    """检查 name（待验对象）能否作为受控模型名，返回 bool，无业务异常。"""
+    return (isinstance(name, str) and name != os.getenv("ATLAS_LLM_APPKEY")
+            and bool(re.fullmatch(_MODEL, name)) and ".." not in name
+            and "//" not in name and not name.endswith("/") and not name.startswith(("sk-", "gw_live_")))
+
+
+def model_for(requested: str | None = None) -> str:
+    """将 requested（可选 str 请求名）解析为部署授权的模型名 str，离线、配置非法或路由未授权抛 ModelError。"""
+    source = mode()
+    if source == "offline":
+        raise ModelError("offline")
+    # AppKey 不应将 CLI 默认值误作已审批的云端部署名。
+    default = os.getenv("ATLAS_LLM_MODEL", "" if source == "appkey" and _production() else "qwen2.5:3b")
+    if not _valid_model(default):
+        raise ModelError("configuration")
+    raw = os.getenv("ATLAS_LLM_MODELS_JSON")
+    if raw is not None:
+        try:
+            if len(raw) > 16384:
+                raise ValueError
+            routes = _load(raw)
+            if (not 1 <= len(routes) <= 64 or any(not _valid_model(key) or not _valid_model(value)
+                                                  for key, value in routes.items())
+                    or routes.get(default, default) != default):
+                raise ValueError
+        except _INVALID:
+            raise ModelError("configuration") from None
+        if requested is None or requested == default:
+            return default
+        if not isinstance(requested, str) or requested not in routes:
+            raise ModelError("model_not_allowed")
+        return routes[requested]
+    if (_production() and requested not in (None, default)
+            and (not isinstance(requested, str) or requested not in _SINGLE_MODEL_ALIASES)):
+        raise ModelError("model_not_allowed")
+    return default
+
+
 def _schema(spec: dict, depth: int = 0) -> dict:
     """将 spec（约束字典）按 depth（int，当前层级）转为校验规则 dict，非法约束抛 ValueError、KeyError 或 SchemaError。"""
     if not isinstance(spec, dict) or depth > 12:
@@ -189,6 +237,9 @@ def _calls(items: list, rules: dict[str, SchemaValidator], seen: set[str], local
         checked = []
         for item in items:
             if local:
+                # 简写允许省略类型，但显式声明的其他操作不能被提升为函数候选。
+                if item.get("type", "function") != "function":
+                    raise ValueError
                 # 本地模型只需预测名称和参数。标识由平台分配，模型无法借用已有调用的标识。
                 identifier = "call_" + uuid.uuid4().hex
                 fn = item.get("function", item)
@@ -247,17 +298,26 @@ def _prepare(chat: _Chat) -> tuple[dict, set[str], SchemaValidator | None]:
     return rules, seen, _format(chat.response_format)
 
 
-def _remaining(deadline: float) -> float:
-    """从 deadline（float，单调钟截止秒）计算剩余秒数 float，耗尽抛 ModelError。"""
+def _remaining(deadline: float, cancel: threading.Event | None = None) -> float:
+    """用 deadline（float 单调钟截止秒）与 cancel（可选线程事件）计算剩余秒数 float，取消或超时抛 ModelError。"""
+    if cancel is not None and cancel.is_set():
+        raise ModelError("cancelled")
     left = deadline - time.monotonic()
     if left <= 0:
         raise ModelError("timeout")
     return left
 
 
-def _process(argv: list[str], env: dict[str, str], data: bytes, deadline: float) -> tuple[bytes, bytes]:
-    """用 argv（字符串列表）、env（环境字典）和 data（输入字节）执行到 deadline（float 秒），返回两路字节，失败抛 ModelError、TimeoutExpired 或 OSError。"""
-    _remaining(deadline)
+def _interval(deadline: float, cancel: threading.Event | None) -> float:
+    """依 deadline（float 截止秒）及 cancel（可选线程事件）返回单次可等待秒数 float，超时或取消抛 ModelError。"""
+    left = _remaining(deadline, cancel)
+    return left if cancel is None else min(left, 0.05)
+
+
+def _process(argv: list[str], env: dict[str, str], data: bytes, deadline: float,
+             cancel: threading.Event | None = None) -> tuple[bytes, bytes]:
+    """用 argv（参数列表）、env（环境字典）、data（字节）、deadline（float 截止秒）及 cancel（可选线程事件）运行子进程，返回双路字节，失败抛 ModelError 或 OSError。"""
+    _remaining(deadline, cancel)
     with subprocess.Popen(argv, shell=False, env=env, stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0) as proc:
         out, err = bytearray(), bytearray()
@@ -271,7 +331,7 @@ def _process(argv: list[str], env: dict[str, str], data: bytes, deadline: float)
                 else:
                     proc.stdin.close()
                 while events.get_map():
-                    for key, _ in events.select(_remaining(deadline)):
+                    for key, _ in events.select(_interval(deadline, cancel)):
                         if key.fileobj is proc.stdin:
                             data = data[os.write(key.fd, data[:4096]):]
                             if not data:
@@ -285,7 +345,13 @@ def _process(argv: list[str], env: dict[str, str], data: bytes, deadline: float)
                             raise ModelError("truncated")
                         else:
                             key.data.extend(block)
-            if proc.wait(timeout=_remaining(deadline)) != 0:
+            # 即使子进程提前关闭标准流，等待退出期间也要继续响应取消。
+            while proc.poll() is None:
+                try:
+                    proc.wait(timeout=_interval(deadline, cancel))
+                except subprocess.TimeoutExpired:
+                    continue
+            if proc.returncode != 0:
                 raise ModelError("unavailable")
             return bytes(out), bytes(err)
         finally:
@@ -323,10 +389,11 @@ def _prompt(chat: _Chat, rules: dict, structured: bool) -> bytes:
     return data
 
 
-def _cli(chat: _Chat, model: str, rules: dict, structured: bool, deadline: float) -> dict:
+def _cli(chat: _Chat, model: str, rules: dict, structured: bool, deadline: float,
+         cancel: threading.Event | None) -> dict:
     """将 chat（_Chat 对话）与 rules（工具字典）提交至 model（str 部署名）执行本地推理。
 
-    structured（bool）指定是否输出 JSON，deadline（float）为单调钟截止秒。
+    structured（bool）指定是否输出 JSON，deadline（float）为单调钟截止秒，cancel 为可选线程取消事件。
     返回原始候选 dict，失败抛 ModelError、TimeoutExpired、OSError 或 ValueError。
     """
     executable = shutil.which("ollama")
@@ -337,20 +404,28 @@ def _cli(chat: _Chat, model: str, rules: dict, structured: bool, deadline: float
     # 不继承应用密钥、代理、终端历史或用户配置，也不允许命令行参数来自消息。
     env = {"HOME": "/dev/null", "OLLAMA_NOHISTORY": "1"}
     host = os.getenv("OLLAMA_HOST")
-    if host:
+    if host is not None:
         if not re.fullmatch(r"(?:https?://)?(?:[a-zA-Z0-9._-]+|\[[0-9a-fA-F:]+])(?::[0-9]{1,5})?/?", host):
             raise ModelError("configuration")
+        try:
+            endpoint = urlsplit(host if "://" in host else "http://" + host)
+            domain = (endpoint.hostname or "").rstrip(".")
+            if not domain or endpoint.port == 0 or domain == "ollama.com" or domain.endswith(".ollama.com"):
+                raise ValueError
+        except ValueError:
+            raise ModelError("configuration") from None
         env["OLLAMA_HOST"] = host
     data = _prompt(chat, rules, structured)
+    run = _process if cancel is None else partial(_process, cancel=cancel)
     # run 会在模型缺失时尝试拉取。先检查本地模型，并排除可能把文本路径当成附件的视觉模型。
-    info, _ = _process([executable, "show", model], env, b"", deadline)
+    info, _ = run([executable, "show", model], env, b"", deadline)
     if (not re.search(rb"(?m)^[ \t]*completion[ \t]*$", info)
-            or re.search(rb"(?im)^[ \t]*(?:vision|audio|remote model|remote host)\b", info)):
+            or re.search(rb"(?im)^[ \t]*(?:vision|audio|remote|cloud)\b", info)):
         raise ModelError("configuration")
     argv = [executable, "run", model, "--nowordwrap", "--hidethinking", "--verbose"]
     if rules or structured:
         argv.extend(["--format", "json"])
-    output, metrics = _process(argv, env, data, deadline)
+    output, metrics = run(argv, env, data, deadline)
     text = output.decode("utf-8").strip()
     # 只读取命令自己报告的计数，不按字符数猜测 token。CLI 不支持设置 num_predict，事后拒绝超额输出。
     prompt_count = re.search(rb"(?m)^prompt eval count:[ \t]*(\d+) token\(s\)", metrics)
@@ -385,7 +460,9 @@ def _endpoint() -> tuple[str, str]:
     try:
         parts = urlsplit(base)
         host = parts.hostname
+        # 常规 HTTP 诊断可能包含 URL。拒绝将认证令牌误植于路径或主机名的配置。
         if (not re.fullmatch(r"[!-~]{1,4096}", key) or not re.fullmatch(r"[!-~]+", base)
+                or key in parts.path.split("/") or (len(key) >= 8 and key in base)
                 or not host or parts.port == 0 or parts.username is not None or parts.password is not None
                 or any(mark in base for mark in ("?", "#", "\\", "%")) or parts.netloc.endswith(":")
                 or not re.fullmatch(r"(?:/[a-zA-Z0-9_-]+)*/v1/?", parts.path)
@@ -402,9 +479,9 @@ def _endpoint() -> tuple[str, str]:
         raise ModelError("configuration") from None
 
 
-async def _post(body: dict, deadline: float) -> dict:
-    """将 body（标准请求字典）在 deadline（单调秒）前提交，返回严格解码的 dict，失败抛 ModelError、HTTPError、TimeoutError 或 ValueError。"""
-    url, key = _endpoint()
+async def _post(body: dict, deadline: float, endpoint: tuple[str, str]) -> dict:
+    """在 deadline（float 截止秒）前将 body（请求字典）提交至 endpoint（地址和凭据字符串对），返回响应 dict，失败抛 ModelError、HTTPError、TimeoutError 或 ValueError。"""
+    url, key = endpoint
     headers = {"Authorization": "Bearer " + key, "Accept-Encoding": "identity"}
     # 整体截止时间还覆盖慢速分块传输。关闭重定向和环境代理，避免把凭据带往第二个端点。
     async with asyncio.timeout(_remaining(deadline)):
@@ -428,20 +505,42 @@ async def _post(body: dict, deadline: float) -> dict:
     return payload
 
 
-def _send(body: dict, deadline: float) -> dict:
-    """在独立线程内用 body（请求字典）和 deadline（单调秒）运行 HTTP 协程，返回响应字典，传递网络、超时或格式异常。"""
-    _remaining(deadline)
-    return asyncio.run(_post(body, deadline))
+async def _send(body: dict, deadline: float, endpoint: tuple[str, str], cancel: threading.Event | None) -> dict:
+    """发送 body（请求字典），受 deadline（float 截止秒）、endpoint（地址凭据对）、cancel（可选线程事件）约束，返回 dict，传递网络、超时、取消或格式异常。"""
+    _remaining(deadline, cancel)
+    if cancel is None:
+        return await _post(body, deadline, endpoint)
+    # 仅取消等待 Future 无法关闭已建立的连接。取消实际发送协程，让 HTTP 客户端退出上下文。
+    call = asyncio.create_task(_post(body, deadline, endpoint))
+    try:
+        while not call.done():
+            await asyncio.wait({call}, timeout=_interval(deadline, cancel))
+        return call.result()
+    finally:
+        if not call.done():
+            call.cancel()
+        await asyncio.gather(call, return_exceptions=True)
 
 
-def _appkey(chat: _Chat, model: str, deadline: float) -> dict:
-    """把 chat（_Chat 对话）映射到 model（str 模型名）并限定 deadline（float 秒），返回供应商 dict，传递网络、协议或超时异常。"""
+def _exchange(body: dict, deadline: float, endpoint: tuple[str, str], cancel: threading.Event | None) -> dict:
+    """工作线程执行 body（字典）、deadline（float 秒）、endpoint（地址凭据对）与 cancel（可选线程事件）对应的 HTTP 请求，返回 dict，传递网络、超时、取消或格式异常。"""
+    return asyncio.run(_send(body, deadline, endpoint, cancel))
+
+
+def _appkey(chat: _Chat, model: str, deadline: float, endpoint: tuple[str, str], cancel: threading.Event | None) -> dict:
+    """将 chat（_Chat 对话）与 model（str 模型名）提交至 endpoint（地址凭据对），以 deadline（float 秒）和 cancel（可选线程事件）限时，返回 dict，传递传输、协议、取消或超时异常。"""
     body = chat.model_dump(exclude_none=True, exclude_unset=True)
     body.update(model=model, stream=False)
     # 同步接口可能位于已有事件循环中。外层等待另设截止时间，防止阻塞式域名解析拖延协程回收。
-    pending = _HTTP_WORKER.submit(_send, body, deadline)
+    pending = _HTTP_WORKER.submit(_exchange, body, deadline, endpoint, cancel)
     try:
-        return pending.result(timeout=_remaining(deadline))
+        while not pending.done():
+            try:
+                return pending.result(timeout=_interval(deadline, cancel))
+            except TimeoutError:
+                # 区分轮询间隔到期和上游真实超时，后者在 result 中原样传出。
+                continue
+        return pending.result()
     finally:
         pending.cancel()
 
@@ -480,11 +579,21 @@ def _result(raw: dict, source: str, model: str, chat: _Chat, rules: dict,
             obj = _load(content)
             validator.validate_python(obj, strict=True)
             clean["content"] = _dump(obj)
-    # 供应商的私有字段、推理草稿和费用值不进入通用回包。外层编号是本次适配器调用的本地编号。
+    # 路由和计费必须绑定实际返回模型。多模型或生产请求拒绝无模型证明和换模回包。
+    if (source == "appkey" and (_production() or "ATLAS_LLM_MODELS_JSON" in os.environ)
+            and raw.get("model") != model):
+        raise ModelError("model_mismatch")
     actual = raw.get("model", model)
-    if not isinstance(actual, str) or not re.fullmatch(_MODEL, actual):
+    if not _valid_model(actual):
         raise ValueError
-    result = {"id": "chatcmpl-" + uuid.uuid4().hex, "object": "chat.completion", "created": int(time.time()),
+    # 保留上游可用的请求标识供对账。缺失时显式标注本地生成，不能拿它冒充供应商凭证。
+    upstream = raw.get("id")
+    if (not isinstance(upstream, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", upstream)
+            or upstream.startswith(("sk-", "gw_live_"))):
+        upstream = None
+    result = {"id": upstream or "chatcmpl-" + uuid.uuid4().hex, "id_origin": "provider" if upstream else "adapter",
+              "model_origin": "cli" if source == "cli" else "provider" if "model" in raw else "configured",
+              "object": "chat.completion", "created": int(time.time()),
               "source": source, "model": actual, "choices": [{"index": 0, "message": clean, "finish_reason": finish}]}
     usage = raw.get("usage")
     if usage is not None:
@@ -497,38 +606,47 @@ def _result(raw: dict, source: str, model: str, chat: _Chat, rules: dict,
         budget = chat.max_completion_tokens or chat.max_tokens
         if budget and completion > budget:
             raise ModelError("truncated")
-        result["usage"] = {"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": total}
+        # 有可见生成内容时，全零占位统计不代表零消耗。保留回复，让账务进入待核对。
+        if total:
+            result["usage"] = {"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": total}
     return result
 
 
-def complete(body: dict, timeout: float | None = None) -> dict:
-    """接收 body（Chat Completions 字典）和 timeout（可选秒数 float），返回带来源的非流式 dict，离线、配置、输入、超时或协议失败统一抛 ModelError。"""
+def complete(body: dict, timeout: float | None = None, *, cancel: threading.Event | None = None) -> dict:
+    """接收 body（Chat Completions 字典）、timeout（可选秒数 float）和 cancel（可选线程事件），返回带来源的非流式 dict，离线、配置、取消、超时或协议失败统一抛 ModelError。"""
     source = mode()
     if source == "offline":
         raise ModelError("offline")
-    model = os.getenv("ATLAS_LLM_MODEL", "qwen2.5:3b")
-    if not re.fullmatch(_MODEL, model) or ".." in model or "//" in model or model.endswith("/"):
-        raise ModelError("configuration")
     try:
         seconds = 60.0 if timeout is None else timeout
-        if type(seconds) not in (float, int) or not 0 < seconds <= 300 or not math.isfinite(seconds):
+        if (type(seconds) not in (float, int) or not 0 < seconds <= 300 or not math.isfinite(seconds)
+                or (cancel is not None and not isinstance(cancel, threading.Event))):
             raise ValueError
         deadline = time.monotonic() + seconds
         if not isinstance(body, dict) or len(_dump(body).encode("utf-8")) > _REQUEST_LIMIT:
             raise ValueError
         chat = _Chat.model_validate(body)
+        model = model_for(chat.model)
         rules, seen, validator = _prepare(chat)
+        endpoint = _endpoint() if source == "appkey" else None
+        host = os.getenv("OLLAMA_HOST")
     except _INVALID:
         raise ModelError("invalid_request") from None
-    if not _SLOT.acquire(timeout=_remaining(deadline)):
-        raise ModelError("timeout")
+    while not _SLOT.acquire(timeout=_interval(deadline, cancel)):
+        _remaining(deadline, cancel)
     try:
+        # 排队期间更换模式、模型或端点，旧请求必须重新获得业务授权，不能改投新供应商。
+        _remaining(deadline, cancel)
+        if (source != mode() or model_for(chat.model) != model
+                or (endpoint is not None and _endpoint() != endpoint)
+                or (source == "cli" and os.getenv("OLLAMA_HOST") != host)):
+            raise ModelError("configuration")
         if source == "cli":
-            raw = _cli(chat, model, rules, validator is not None, deadline)
+            raw = _cli(chat, model, rules, validator is not None, deadline, cancel)
         else:
-            raw = _appkey(chat, model, deadline)
+            raw = _appkey(chat, model, deadline, endpoint, cancel)
         result = _result(raw, source, model, chat, rules, seen, validator)
-        _remaining(deadline)
+        _remaining(deadline, cancel)
         return result
     except (TimeoutError, subprocess.TimeoutExpired, httpx.TimeoutException):
         raise ModelError("timeout") from None

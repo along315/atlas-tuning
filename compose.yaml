@@ -65,6 +65,8 @@ services:
     environment:
       DATABASE_URL: "postgresql+psycopg://atlas_app:${ATLAS_DB_PASSWORD:?请配置业务数据库口令}@db:5432/atlas"
       ATLAS_DATA_DIR: /data
+      # 即使同机运行同一产品的多个副本，默认也按独立 Compose 项目隔离浏览器登录。
+      ATLAS_INSTANCE_ID: "${ATLAS_INSTANCE_ID:-${COMPOSE_PROJECT_NAME}}"
       ATLAS_SECURE_COOKIE: "${ATLAS_SECURE_COOKIE:-1}"
       ATLAS_ORIGINS: "${ATLAS_ORIGINS:-}"
       ATLAS_BOOTSTRAP_SCHEMA: "${ATLAS_BOOTSTRAP_SCHEMA:-1}"

@@ -1,12 +1,14 @@
 # 模型训练与对齐验收记录
 
+[五轮复审与空店就绪结果](RELEASE.md) · [本轮升级](UPGRADE.md)
+
 | 验收项 | 结果及可复验入口 |
 |---|---|
-| 隔离业务回归 | Python 3.12 的 `python -m pytest -q` 通过 107 项，3 项按环境开关跳过。跳过项未计入通过数 |
+| 隔离业务回归 | Python 3.12 的 `python -m pytest -q` 通过 163 项，5 项按环境开关跳过。跳过项未计入通过数 |
 | 前端 | Node.js 22 的 `npm run build` 已完成 TypeScript 检查与 Vite 构建 |
 | 数据库 | 在独立 PostgreSQL 17 + pgvector 空库执行 [ddl.sql](../versions/f-261228-atlas-tuning/ddl.sql)，关闭自动建表，再运行 `python -m app.schema_check` 与合成数据初始化 |
 | 容器安装 | 在新目录运行脚本的 offline 配置、构建、健康检查、样本初始化、两店登录与登出校验，随后停机保留卷 |
-| 页面 | Chrome 实际操作，录制时间 2026-12-28 02:37:57 UTC，成片 20.76 秒。见[录屏](media/walkthrough.mp4)与[复验脚本](../e2e/README.md) |
+| 页面 | Chrome 实际操作，录制时间 2026-12-28 03:49:44 UTC，成片 21.44 秒。见[录屏](media/walkthrough.mp4)与[复验脚本](../e2e/README.md) |
 | 模型 | 通用适配器的常规测试使用隔离进程和本机 HTTP 回环。共享适配器另以本机 Ollama 验证文本、结构化 JSON 和工具往返。未用外部商业密钥 |
 
 ## 专项证据

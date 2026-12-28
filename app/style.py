@@ -20,7 +20,7 @@ QWEN_REVISION = "aa8e72537993ba99e69dfaafa59ed015b17504d1"
 TRAIN_ENV = {
     "llamafactory": "0.9.3", "torch": "2.6.0", "torchvision": "0.21.0", "transformers": "4.52.4",
     "datasets": "3.6.0", "peft": "0.15.2", "accelerate": "1.7.0", "trl": "0.9.6",
-    "tokenizers": "0.21.1", "bitsandbytes": "0.45.5",
+    "tokenizers": "0.21.1", "bitsandbytes": "0.45.5", "numpy": "1.26.4", "pyarrow": "18.1.0",
 }
 CONFIG = {
     "model": "Qwen/Qwen2.5-3B-Instruct", "rank": 64, "alpha": 128, "learning_rate": 2e-4,
@@ -60,8 +60,11 @@ def logits(weights: list[list[float]], vector: dict[int, float]) -> list[float]:
     return [sum(coeff[i] * weight for i, weight in vector.items()) for coeff in weights]
 
 
-def render(weights: list[list[float]], question: str, fact: str) -> str:
-    """使用 weights 浮点矩阵与 question 字符串选择语气，拼接 fact 事实原文并返回文本，违规抛 ValueError。"""
+def render(weights: list[list[float]] | dict, question: str, fact: str) -> str:
+    """使用 weights 浮点矩阵或模型别名字典与 question 字符串改写 fact 字符串，返回答复，违规抛 ValueError 或 HTTPException。"""
+    if isinstance(weights, dict):
+        from .adapter_assets import generate
+        return generate(weights, question, fact)
     scores = logits(weights, features(safe_text(question)))
     # 风格模型仅能选取审核过的前缀，无法编造正文、改变数字或执行业务动作。
     answer = PREFIXES[max(range(len(scores)), key=scores.__getitem__)] + safe_text(fact)

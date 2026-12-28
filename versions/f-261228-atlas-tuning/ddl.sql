@@ -65,6 +65,8 @@ CREATE TABLE tuning_runs (
     dataset_id VARCHAR(32) NOT NULL,
     digest VARCHAR(64) NOT NULL,
     stage VARCHAR NOT NULL,
+    backend VARCHAR(24) DEFAULT 'cpu' NOT NULL,
+    manifest JSON DEFAULT '{}' NOT NULL,
     parent_id VARCHAR(32),
     epochs INTEGER NOT NULL,
     created_at VARCHAR(40) NOT NULL,
@@ -80,6 +82,8 @@ CREATE TABLE tuning_runs (
     PRIMARY KEY (id),
     CONSTRAINT uq_tuning_request UNIQUE (shop_id, request_id)
 );
+
+CREATE INDEX ix_tuning_pick_job ON tuning_runs (backend, status, created_at);
 
 CREATE INDEX ix_tuning_runs_recent ON tuning_runs (shop_id, created_at);
 
@@ -111,6 +115,7 @@ CREATE TABLE tuning_deployments (
     revision INTEGER NOT NULL,
     run_id VARCHAR NOT NULL,
     previous_id VARCHAR,
+    study_id VARCHAR(32),
     model VARCHAR NOT NULL,
     action VARCHAR NOT NULL,
     safety_passed BOOLEAN NOT NULL,

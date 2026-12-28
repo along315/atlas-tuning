@@ -1,0 +1,10 @@
+# 本地权重只读挂载，仅在本仓存在 models 目录或显式指定外部目录时由运维脚本启用。
+services:
+  app:
+    volumes:
+      - type: bind
+        source: ${ATLAS_MODELS_DIR:-./models}
+        target: /models
+        read_only: true
+        bind:
+          create_host_path: false

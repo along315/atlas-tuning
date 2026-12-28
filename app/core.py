@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -9,7 +10,7 @@ import secrets
 import time
 import uuid
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -20,8 +21,9 @@ from sqlalchemy import JSON, BigInteger, Boolean, ForeignKey, String, create_eng
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
 PRODUCT = "atlas-tuning"
-COOKIE = PRODUCT.replace("-", "_") + "_session"
 ROLES = {"admin", "reviewer", "operator", "agent", "visitor"}
+SAMPLE_ROLES = {"admin": "平台管理员", "operator": "运营专员", "reviewer": "审核主管",
+                "agent": "销售顾问", "visitor": "访客"}
 DATA_DIR = Path(os.getenv("ATLAS_DATA_DIR", "./data")).resolve()
 DATA_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
 URL = os.getenv("DATABASE_URL") or f"sqlite:///{DATA_DIR / 'atlas.db'}"
@@ -84,6 +86,8 @@ class Actor:
     role: str
     shop_id: str
     name: str
+    # 追踪标识随已认证身份传递，在线程池内不依赖线程局部变量，也不参与身份相等比较。
+    trace_id: str = field(default="", compare=False, repr=False)
 
 
 def db() -> Iterator[Session]:
@@ -95,6 +99,44 @@ def db() -> Iterator[Session]:
 def digest(value: str) -> str:
     """计算随机令牌的存储摘要。value 为字符串，返回十六进制字符串，编码无效时抛 UnicodeError。"""
     return hashlib.sha256(value.encode()).hexdigest()
+
+
+# 数据库地址和目录在引擎初始化时冻结，与本次进程的连接配置保持一致。
+_INSTANCE_FALLBACK = json.dumps([str(DATA_DIR), engine.url.drivername, engine.url.host, engine.url.port, engine.url.database])
+
+
+def session_cookie() -> str:
+    """无参数，返回部署隔离的 Cookie 名称字符串，实例标识不合法时抛 ValueError。"""
+    identifier = os.getenv("ATLAS_INSTANCE_ID")
+    if identifier is None:
+        # 直接运行时以独立数据目录和库位置区分实例。口令轮换不应改变实例身份。
+        identifier = _INSTANCE_FALLBACK
+    elif not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,95}", identifier):
+        raise ValueError("ATLAS_INSTANCE_ID 需为 1 至 96 位字母、数字、下划线或连字符，首位是字母或数字")
+    return PRODUCT.replace("-", "_") + "_session_" + digest(identifier)[:24]
+
+
+# 浏览器不按端口隔离 Cookie。只识别本实例的名称，不读写上版无实例区分的旧 Cookie。
+COOKIE = session_cookie()
+
+
+def session_digest(token: str) -> str:
+    """将令牌字符串与当前实例共同绑定，返回服务端会话摘要字符串，编码失败抛 UnicodeError。"""
+    return digest(f"session:v2:{COOKIE}:{token}")
+
+
+def bind_actor(request: Request, identity: Actor) -> Actor:
+    """将认证身份与当前请求的可信链路关联并返回 Actor，非法外部追踪值自动丢弃，无业务异常。"""
+    trace_id = getattr(request.state, "atlas_trace_id", None) or uuid.uuid4().hex
+    values = request.headers.getlist("x-atlas-trace-id")
+    # 只有本机服务名册中已验证且可识别的服务允许延续上游链路，浏览器和重复头永不采信。
+    if (identity.role == "service" and identity.name in _SERVICE_CODES and len(values) == 1
+            and re.fullmatch(r"[0-9a-f]{32}", values[0])):
+        trace_id = values[0]
+    bound = Actor(identity.user_id, identity.role, identity.shop_id, identity.name, trace_id)
+    request.state.atlas_trace_id = trace_id
+    request.state.atlas_actor = bound
+    return bound
 
 
 # 权限仅取自受信的入站凭据和实际应用名，不能由 URL 参数或业务正文指定。
@@ -241,7 +283,20 @@ def validate_config() -> None:
         raise ValueError("ATLAS_ENV 应为 production、development 或 test")
     if mode == "production" and (not os.getenv("DATABASE_URL") or engine.dialect.name != "postgresql"):
         raise ValueError("生产环境必须显式配置 PostgreSQL 数据库")
+    if mode == "production" and os.getenv("ATLAS_SEED_PASSWORD"):
+        raise ValueError("生产实例不得加载样本初始化口令")
     secure_cookie()
+    if session_cookie() != COOKIE:
+        raise ValueError("实例标识已变化，请重启应用后再登录")
+    # 来源地址由 Uvicorn 在明确声明的代理上解析，业务端不读取客户端自行提供的转发头。
+    proxies = os.getenv("FORWARDED_ALLOW_IPS", "127.0.0.1")
+    if proxies:
+        try:
+            networks = [ipaddress.ip_network(value.strip()) for value in proxies.split(",")]
+            if any(net.prefixlen == 0 or net.network_address.is_multicast for net in networks):
+                raise ValueError
+        except ValueError:
+            raise ValueError("FORWARDED_ALLOW_IPS 只能列出明确受信的代理地址或网段") from None
     flag("ATLAS_ALLOW_HTTP_PEERS", False)
     flag("ATLAS_BOOTSTRAP_SCHEMA", True)
     trusted_origins()
@@ -254,6 +309,21 @@ def validate_config() -> None:
             raise ValueError("出站服务没有配置店铺")
         for shop, cfg in shops.items():
             peer_config(name, shop, cfg, seen)
+
+
+def validate_store(session: Session) -> None:
+    """在给定 SQLAlchemy 会话中复核正式库来源，成功返回空，检测到内置演示库抛 ValueError，读库错误向上传递。"""
+    if os.getenv("ATLAS_ENV") != "production":
+        return
+    # 新版种子留有固定的初始化事件。旧版本以两店的整组预置账号做兼容识别，不因单个同名管理员误伤正式库。
+    if session.get(AuditEvent, "seed:" + PRODUCT) is not None:
+        raise ValueError("当前为已标记的演示库，正式部署必须从审核后的数据初始化")
+    baseline = {(f"{role}-{suffix}", name, role, f"shop-{suffix}")
+                for role, name in SAMPLE_ROLES.items() for suffix in ("a", "b")}
+    rows = session.execute(select(Account.username, Account.name, Account.role, Account.shop_id).where(
+        Account.username.in_([row[0] for row in baseline])).limit(len(baseline)))
+    if set(rows) == baseline:
+        raise ValueError("当前数据库保留完整演示账号组，禁止切换为正式环境")
 
 
 def resolve_actor(request: Request, session: Session) -> Actor:
@@ -269,19 +339,21 @@ def resolve_actor(request: Request, session: Session) -> Actor:
                 raise HTTPException(503, "服务认证配置不可用") from None
             for item in identities:
                 if secrets.compare_digest(item["token"].encode(), token.encode()):
+                    # 权限拒绝同样需要知道发起服务和归属店铺，先绑定已验证身份，再判断资源权限。
+                    identity = bind_actor(request, Actor("service:" + item["name"], "service", item["shop_id"], item["name"]))
                     if not service_allowed(item["name"], PRODUCT, request.method, request.scope["path"]):
                         raise HTTPException(403, "服务没有此操作权限")
-                    return Actor("service:" + item["name"], "service", item["shop_id"], item["name"])
+                    return identity
         raise HTTPException(401, "服务凭证无效")
     token = request.cookies.get(COOKIE, "")
     if token:
         user = session.scalar(
             select(Account).join(LoginSession, LoginSession.user_id == Account.id).where(
-                LoginSession.digest == digest(token), LoginSession.expires > int(time.time()), Account.enabled.is_(True)
+                LoginSession.digest == session_digest(token), LoginSession.expires > int(time.time()), Account.enabled.is_(True)
             )
         )
-        if user:
-            return Actor(user.id, user.role, user.shop_id, user.name)
+        if user and user.role in ROLES:
+            return bind_actor(request, Actor(user.id, user.role, user.shop_id, user.name))
     raise HTTPException(401, "请先登录或重新验证身份")
 
 
@@ -317,6 +389,8 @@ def peer(service: str, me: Actor, method: str, path: str, **kwargs: Any) -> http
         # 固定目标和认证头，不向重定向站点或环境代理转交服务令牌。
         headers = httpx.Headers(kwargs.pop("headers", {}))
         headers["Authorization"] = "Bearer " + token
+        # 头部由认证上下文覆盖，业务调用方不能用自带的同名字段改写链路。
+        headers["X-Atlas-Trace-ID"] = me.trace_id if re.fullmatch(r"[0-9a-f]{32}", me.trace_id) else uuid.uuid4().hex
         kwargs.pop("follow_redirects", None)
         timeout = kwargs.pop("timeout", 15)
         with httpx.Client(timeout=timeout, trust_env=False, follow_redirects=False) as client:

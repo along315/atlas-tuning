@@ -55,6 +55,7 @@ class Run(Base):
     __table_args__ = (
         UniqueConstraint("shop_id", "request_id", name="uq_tuning_request"),
         Index("ix_tuning_runs_recent", "shop_id", "created_at"),
+        Index("ix_tuning_pick_job", "backend", "status", "created_at"),
     )
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=uid)
     shop_id: Mapped[str] = mapped_column(String(100))
@@ -62,6 +63,8 @@ class Run(Base):
     dataset_id: Mapped[str] = mapped_column(String(32))
     digest: Mapped[str] = mapped_column(String(64))
     stage: Mapped[str]
+    backend: Mapped[str] = mapped_column(String(24), default="cpu", server_default="cpu")
+    manifest: Mapped[dict] = mapped_column(JSON, default=dict, server_default="{}")
     parent_id: Mapped[str | None] = mapped_column(String(32))
     epochs: Mapped[int]
     created_at: Mapped[str] = mapped_column(String(40), default=now)
@@ -110,6 +113,7 @@ class Deployment(Base):
     revision: Mapped[int] = mapped_column(primary_key=True)
     run_id: Mapped[str]
     previous_id: Mapped[str | None]
+    study_id: Mapped[str | None] = mapped_column(String(32))
     model: Mapped[str]
     action: Mapped[str]
     safety_passed: Mapped[bool]
@@ -145,18 +149,19 @@ def artifact_id(run: Run, weights: list) -> str:
 def version_name(run: Run) -> str:
     """将 run 作业转换成防止数字串被上游误作电话的分段版本字符串，无业务异常。"""
     suffix = ".".join(run.id[i:i + 4] for i in range(0, len(run.id), 4))
-    return f"{MODEL}/{run.stage}/{suffix}"
+    engine = "atlas-qwen-qlora-v1" if run.backend == "llamafactory" else MODEL
+    return f"{engine}/{run.stage}/{suffix}"
 
 
-def load_model(session: Session, shop: str, run_id: str) -> tuple[str, list]:
-    """使用 session 会话、shop 字符串和 run_id 字符串加载模型名及权重元组，未成功或损坏抛 HTTPException。"""
+def load_model(session: Session, shop: str, run_id: str) -> tuple[str, list | dict]:
+    """使用 session 会话、shop 字符串和 run_id 字符串加载模型名及权重列表或适配器字典元组，未成功或损坏抛 HTTPException。"""
     if run_id == "base":
         weights = base_weights()
         if not safety_gate(weights):
             raise HTTPException(409, "基线安全检查失败")
         return f"{MODEL}/base", weights
     run = owned(session, Run, shop, run_id)
-    if not demo_enabled():
+    if not demo_enabled() or run.backend == "llamafactory":
         # 线上读取不能仅信任历史发布时的安全位。候选预览、三版对照和在线推理共用此处的来源检查。
         data = owned(session, Snapshot, shop, run.dataset_id)
         check_source(data.source, data.rows, data.exports)
@@ -165,13 +170,16 @@ def load_model(session: Session, shop: str, run_id: str) -> tuple[str, list]:
         if run.stage == "dpo" and run.parent_id:
             parent = owned(session, Run, shop, run.parent_id)
             # 只允许一层 SFT 父作业，避免沿错误或循环引用递归加载。
-            if (parent.stage != "sft" or parent.parent_id is not None or parent.dataset_id != data.id
+            if (parent.stage != "sft" or parent.backend != run.backend or parent.parent_id is not None or parent.dataset_id != data.id
                     or parent.digest != data.digest):
                 raise HTTPException(409, "正式模型父版本来源不一致")
             load_model(session, shop, parent.id)
         elif run.stage != "sft" or run.parent_id is not None:
             raise HTTPException(409, "正式模型的训练阶段或父版本不完整")
-    if (run.status != "succeeded" or not run.safety_passed or not safety_gate(run.weights)
+    if run.backend == "llamafactory":
+        from .adapter_assets import verify_artifact
+        return version_name(run), verify_artifact(run, parent.artifact if run.parent_id else None)
+    if (run.backend != "cpu" or run.status != "succeeded" or not run.safety_passed or not safety_gate(run.weights)
             or artifact_id(run, run.weights) != run.artifact):
         raise HTTPException(409, "训练尚未成功，或产物完整性与安全检查失败")
     return version_name(run), run.weights
@@ -187,6 +195,7 @@ def run_info(run: Run) -> dict:
     """从 run 作业对象构建脱敏运行明细字典，无业务异常。"""
     return {"id": run.id, "dataset_id": run.dataset_id, "digest": run.digest, "stage": run.stage,
             "parent_id": run.parent_id, "epochs": run.epochs, "status": run.status, "created_at": run.created_at,
+            "backend": run.backend, "manifest": run.manifest,
             "model": version_name(run), "metrics": run.metrics, "logs": run.logs, "error": run.error,
             "loss": run.metrics[-1]["loss"] if run.metrics else None, "artifact": run.artifact,
             "safety_passed": run.safety_passed, "attempt": run.attempt, "lease_until": run.lease_until}
@@ -195,6 +204,7 @@ def run_info(run: Run) -> dict:
 def deployment_info(record: Deployment | None) -> dict:
     """从 record 可空发布对象生成双通道版本字典，空历史使用内置基线，无业务异常。"""
     return {"revision": record.revision if record else 0, "run_id": record.run_id if record else "base",
+            "study_id": record.study_id if record else None,
             "model": record.model if record else f"{MODEL}/base", "previous_id": record.previous_id if record else None,
             "created_at": record.created_at if record else None, "channels": ["text", "voice"],
             "action": record.action if record else "initial",

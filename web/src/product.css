@@ -76,3 +76,12 @@
     .train-form .segmented button { font-size: 12px; }
   }
 }
+
+[data-product="tuning"] {
+  .frame-shop { max-width: 25vw; overflow: hidden; text-overflow: ellipsis; }
+  .import-form:has([name="format"]) { grid-template-columns: repeat(auto-fit, minmax(min(100%,180px), 1fr)); }
+  .benchmark-form .toolbar, .inset form.toolbar { align-items: flex-end; }
+  .benchmark-form .field, .inset form.toolbar .field { flex: 1 1 200px; min-width: 0; }
+  .benchmark-form textarea { white-space: pre; overflow: auto; font-family: var(--mono); }
+  .kv dd, .mono, .rank-question h3, .notice { overflow-wrap: anywhere; }
+}
