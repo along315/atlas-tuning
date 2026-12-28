@@ -1,5 +1,7 @@
 # 单仓部署与运维
 
+> 建议先按[快速启动](QUICKSTART.md)使用脚本。本文是底层 Compose 手动操作说明，两种初始化流程不要混用。托管 Ollama 的部署应使用脚本管理，手动部署时需提供现有模型服务并指定运行参数。正式部署在 runtime.env 中设置 ATLAS_ENV=production 及 ATLAS_ALLOW_HTTP_PEERS=0。
+
 本手册适用于在一台 Linux 主机上独立运行当前仓库。以下命令均使用 Bash，在仓库根目录执行。准备 Docker Engine、Docker Compose 插件 2.24 或更高版本、OpenSSL、curl 与足够的磁盘空间。首次构建需能获取 Node、Python、Debian 及 pgvector 的镜像和软件包。
 
 每个仓库独立构建 React 页面和 Python 3.12 应用。FastAPI 在容器内的 8000 端口同时提供页面和接口，宿主仅绑定 `127.0.0.1:8621`。PostgreSQL 17 位于专属内部网络，未发布数据库端口。数据库卷 `postgres_data` 和应用文件卷 `app_data` 由 Compose 项目名隔离。
