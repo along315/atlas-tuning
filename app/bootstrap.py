@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from . import domain
 from .access import hasher
-from .core import Account, Base, LoginSession, ROLES, SessionLocal, engine
+from .core import Account, Base, LoginSession, ROLES, SessionLocal, engine, validate_config
 
 
 def create_user(session: Session, username: str, name: str, role: str, shop: str, password: str, reset: bool = False) -> None:
@@ -40,9 +40,13 @@ def main() -> None:
     parser.add_argument("--shop")
     parser.add_argument("--name")
     args = parser.parse_args()
-    Base.metadata.create_all(engine)
+    validate_config()
+    if os.getenv("ATLAS_BOOTSTRAP_SCHEMA", "1") == "1":
+        Base.metadata.create_all(engine)
     with SessionLocal.begin() as session:
         if args.seed:
+            if os.getenv("ATLAS_ENV") == "production":
+                parser.error("生产部署禁止写入合成样本")
             secret = os.getenv("ATLAS_SEED_PASSWORD", "")
             if not secret or args.reset_password or args.username:
                 parser.error("合成数据需要独立的 ATLAS_SEED_PASSWORD，不能与账号管理混用")

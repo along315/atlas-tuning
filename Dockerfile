@@ -1,9 +1,10 @@
 # syntax=docker/dockerfile:1
 # 浏览器代码在独立构建阶段完成类型检查，运行镜像无需携带 Node 和开发依赖。
+FROM ollama/ollama@sha256:f1a705f2bd113fb8d15f85f7c217f0dc5f6bebda6b0cc42b82c3ad165ffcb9dc AS modelcli
 FROM node:22-bookworm-slim AS frontend
 WORKDIR /build/web
 COPY web/package.json web/package-lock.json ./
-RUN npm ci --no-audit --no-fund
+RUN --mount=type=cache,target=/root/.npm npm ci --no-audit --no-fund
 COPY web/ ./
 RUN npm run build
 
@@ -11,8 +12,8 @@ RUN npm run build
 FROM python:3.12-slim-bookworm AS backend
 WORKDIR /build
 COPY requirements.txt requirements-domain.txt ./
-RUN python -m venv /opt/venv \
- && /opt/venv/bin/pip install --no-cache-dir -r requirements.txt \
+RUN --mount=type=cache,target=/root/.cache/pip python -m venv /opt/venv \
+ && /opt/venv/bin/pip install --retries 5 --timeout 90 -r requirements.txt \
  && /opt/venv/bin/pip check
 # 仅部分项目带有合成素材，空目录也能正常构建。
 COPY . /build/context/
@@ -23,16 +24,14 @@ FROM python:3.12-slim-bookworm AS runtime
 ENV PATH="/opt/venv/bin:${PATH}" \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
+    HOME=/tmp \
     XDG_CACHE_HOME=/tmp/cache \
     ATLAS_DATA_DIR=/data
-# ffmpeg 包同时提供 ffprobe，中文字体用于生成含中文的图片和视频。
-RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates ffmpeg fonts-noto-cjk \
- && rm -rf /var/lib/apt/lists/* \
- && groupadd --gid 10001 atlas \
+RUN groupadd --gid 10001 atlas \
  && useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin atlas \
  && install -d -o atlas -g atlas -m 0750 /data
 WORKDIR /srv/atlas
+COPY --from=modelcli /bin/ollama /usr/local/bin/ollama
 COPY --from=backend /opt/venv /opt/venv
 COPY --from=backend /build/samples/ ./docs/samples/
 COPY --from=frontend /build/web/dist/ ./web/dist/

@@ -1,0 +1,78 @@
+/* 保持业务样式与公共登录页隔离。 */
+[data-product="tuning"] {
+  .frame-end { margin-left: auto; }
+  .frame-shop { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; }
+  .page-head h1:focus { outline: none; }
+  .notice { overflow-wrap: anywhere; }
+  .frame-flash { position: sticky; top: calc(var(--top-height) + 8px); z-index: 8; box-shadow: var(--shadow); }
+  .frame-flash > span { flex: 1; }
+  .panel, .stack, .inset, .field, .actions, .page-head > div { min-width: 0; }
+  details > summary { font-weight: 600; color: var(--ink); }
+  details[open] > summary { margin-bottom: 12px; }
+  @media (max-width: 620px) {
+    .breadcrumb > :not(strong), .frame-shop svg { display: none; }
+    .topbar, .top-actions { gap: 6px; }
+    .top-actions { flex-wrap: nowrap; }
+    .frame-shop { white-space: nowrap; }
+  }
+}
+
+[data-product="tuning"] {
+  .train-form .segmented { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); }
+  .train-form .segmented button { padding-inline: 5px; }
+  .train-form .inset { font-size: 13px; }
+  .train-form .inset p { margin-top: 3px; }
+  .train-form .primary { min-height: 40px; margin-top: auto; }
+  .split-counts { color: var(--muted); font-size: 12px; }
+  .split-counts .risk-strip { height: 6px; margin-top: 7px; gap: 3px; }
+  .split-counts .risk-strip i { background: var(--series-1); }
+  .split-counts .risk-strip i:nth-child(2) { background: var(--series-2); }
+  .split-counts .risk-strip i:nth-child(3) { background: var(--series-3); }
+  .loss-summary { display: flex; gap: clamp(16px,2.2vw,38px); flex-wrap: wrap; }
+  .loss-summary strong { display: block; font-size: clamp(19px,1.65vw,26px); line-height: 1.4; font-variant-numeric: tabular-nums; }
+  .loss-summary > div:first-child strong { color: var(--primary); }
+  .loss-summary > div:nth-child(2) strong { color: var(--info); }
+  .tuning-layout .panel + .panel { min-height: 100%; }
+  .tuning-layout .chart { min-height: 218px; }
+  .tuning-layout .chart + .legend { justify-content: center; }
+  .tuning-layout .legend .swatch { margin-right: 4px; }
+  .tuning-layout details .table-wrap { max-height: 280px; margin-bottom: 10px; }
+  .sample-table { max-height: 480px; }
+  .sample-table .wrap { min-width: 185px; }
+  .import-form { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1.2fr) auto; align-items: end; gap: 16px; }
+  .rank-question { display: flex; flex-direction: column; gap: 12px; padding: 18px 0; border-top: 1px solid var(--line); }
+  .rank-question:last-child { padding-bottom: 0; }
+  .rank-question .actions { gap: 5px; }
+  .rank-question summary { font-size: 13px; }
+  .rank-pair { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; }
+  .rank-pair > svg { color: var(--muted); }
+  .rank-pair .badge { font-family: var(--mono); }
+  .rubric { display: flex; gap: 7px 14px; align-items: center; flex-wrap: wrap; color: var(--primary); }
+  .ballots { grid-template-columns: repeat(3, minmax(0,1fr)); gap: 16px; }
+  .ballots .variant p { font-size: 16px; color: var(--ink); margin-bottom: 12px; }
+  .rating-options { display: flex; margin-top: auto; padding: 0; gap: 6px; border: 0; }
+  .rating-options legend { padding: 0; margin-bottom: 5px; font-size: 12px; color: var(--muted); }
+  .rating-options label { flex: 1; position: relative; cursor: pointer; }
+  .rating-options input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
+  .rating-options span { display: grid; place-items: center; border-radius: 7px; background: var(--subtle); border: 1px solid var(--line); font-size: 15px; min-height: 40px; }
+  .rating-options input:hover + span { border-color: var(--primary); }
+  .rating-options input:checked + span { color: white; background: var(--primary); }
+  .rating-options input:focus-visible + span { outline: 3px solid var(--primary); outline-offset: 2px; }
+  .version-list .mono { color: var(--muted); font-size: 12px; }
+  .version-list > li > div { min-width: 0; }
+  .inset .score { font-size: 29px; }
+  .toolbar > select { max-width: min(100%, 420px); }
+  .actions > select { max-width: min(100%, 360px); }
+  @media (max-width: 1100px) {
+    .ballots { grid-template-columns: minmax(0,1fr); }
+    .rating-options { width: min(100%,320px); }
+    .rank-pair { flex-direction: column; align-items: start; }
+    .rank-pair > svg { display: none; }
+  }
+  @media (max-width: 700px) {
+    .import-form { grid-template-columns: minmax(0,1fr); }
+    .loss-summary { gap: 16px; }
+    .loss-summary strong { font-size: 18px; }
+    .train-form .segmented button { font-size: 12px; }
+  }
+}

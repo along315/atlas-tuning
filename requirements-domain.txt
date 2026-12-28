@@ -1,0 +1,1 @@
+# 业务运行仅使用根依赖和 Python 标准库。GPU 训练配方在独立环境运行，详见 docs/ENGINEERING.md。

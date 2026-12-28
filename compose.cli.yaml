@@ -1,0 +1,39 @@
+# 与 compose.yaml 一起使用。只有显式启用 cli 配置或指定 ollama 服务时才会启动模型。
+services:
+  app:
+    # 应用根文件系统只读。CLI 的临时配置应随容器销毁，不写入业务文件卷。
+    environment:
+      HOME: /tmp
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  ollama:
+    # 与 Dockerfile 的 modelcli 阶段固定到同一个多架构镜像，避免客户端与服务端漂移。
+    image: ollama/ollama:0.31.1@sha256:f1a705f2bd113fb8d15f85f7c217f0dc5f6bebda6b0cc42b82c3ad165ffcb9dc
+    profiles: [cli]
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      # 只在本项目容器网络中监听，不映射宿主端口。保留拉取本地模型所需的出站网络。
+      OLLAMA_HOST: "0.0.0.0:11434"
+      OLLAMA_NO_CLOUD: "1"
+      OLLAMA_MAX_LOADED_MODELS: "1"
+      OLLAMA_NUM_PARALLEL: "1"
+    networks: [outbound]
+    volumes:
+      - ollama_data:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+volumes:
+  ollama_data: {}

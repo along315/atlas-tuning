@@ -7,7 +7,7 @@ x-logging: &limited-logs
 
 services:
   db:
-    image: pgvector/pgvector:pg17
+    image: pgvector/pgvector:0.8.5-pg17
     restart: unless-stopped
     stop_grace_period: 60s
     security_opt:

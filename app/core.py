@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import secrets
 import time
 import uuid
@@ -24,7 +25,7 @@ ROLES = {"admin", "reviewer", "operator", "agent", "visitor"}
 DATA_DIR = Path(os.getenv("ATLAS_DATA_DIR", "./data")).resolve()
 DATA_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
 URL = os.getenv("DATABASE_URL") or f"sqlite:///{DATA_DIR / 'atlas.db'}"
-engine = create_engine(URL, pool_pre_ping=True, connect_args={"check_same_thread": False, "timeout": 20} if URL.startswith("sqlite") else {})
+engine = create_engine(URL, pool_pre_ping=True, hide_parameters=True, connect_args={"check_same_thread": False, "timeout": 20} if URL.startswith("sqlite") else {})
 SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
 
 
@@ -96,15 +97,180 @@ def digest(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
 
 
+# 权限仅取自受信的入站凭据和实际应用名，不能由 URL 参数或业务正文指定。
+_PRODUCTS = (
+    "atlas-agentsafety", "atlas-conversations", "atlas-evals", "atlas-harness", "atlas-gateway",
+    "atlas-advisor", "atlas-studio", "atlas-assets", "atlas-clips", "atlas-coach", "atlas-tuning",
+)
+_CODES = {name: f"P{number:02d}" for number, name in enumerate(_PRODUCTS, start=1)}
+_SERVICE_CODES = {alias: code for name, code in _CODES.items() for alias in (name, code)}
+_ID = r"[A-Za-z0-9_:-]{1,128}"
+# 每条规则列出目标、方法、整段路径和允许调用者。未列出的操作一律拒绝服务账号。
+_SERVICE_RULES = {
+    "P01": (("POST", "/api/check", {"P04", "P05", "P06"}),),
+    "P02": (
+        ("GET", "/api/knowledge/search", {"P01", "P04", "P06", "P10"}),
+        ("GET", "/api/knowledge/" + _ID, {"P10"}),
+        ("POST", "/api/ingest", {"P06", "P08", "P09"}),
+        ("GET", "/api/exports", {"P06", "P10", "P11"}),
+        ("GET", "/api/exports/rag", {"P06"}),
+        ("GET", "/api/exports/exam", {"P10"}),
+        ("GET", "/api/exports/(?:sharegpt|alpaca|openai|dpo)", {"P11"}),
+    ),
+    "P03": (
+        ("POST", "/api/cases", {"P06", "P11"}),
+        ("POST", "/api/models/compare", {"P11"}),
+        ("GET", "/api/runs/" + _ID, {"P05"}),
+    ),
+    "P04": (("POST", "/api/runs", {"P03", "P06"}),),
+    "P05": (("POST", "/api/v1/chat/completions", {"P03", "P04", "P06", "P07", "P10"}),),
+    "P06": (("POST", "/api/chat", {"P03"}),),
+    "P08": (
+        ("GET", "/api/search", {"P04", "P06"}),
+        ("GET", "/api/media/" + _ID, {"P04", "P06"}),
+        ("HEAD", "/api/media/" + _ID, {"P04", "P06"}),
+        ("POST", "/api/assets/import", {"P07", "P09"}),
+    ),
+    "P11": (
+        ("GET", "/api/deployment", {"P05", "P06"}),
+        ("POST", "/api/preview", {"P05", "P06"}),
+        ("POST", "/api/compare", {"P03"}),
+        ("POST", "/api/v1/chat/completions", {"P05"}),
+    ),
+}
+
+
+def service_allowed(name: str, target: str, method: str, path: str) -> bool:
+    """按调用方名称、目标仓名、方法和已解码路径四个 str 判定权限，返回 bool，无预期异常。"""
+    if (method, path) == ("GET", "/api/auth/me"):
+        return True
+    code = _SERVICE_CODES.get(name)
+    return any(method == verb and code in callers and re.fullmatch(pattern, path) is not None
+               for verb, pattern, callers in _SERVICE_RULES.get(_CODES.get(target), ()))
+
+
+def flag(key: str, default: bool) -> bool:
+    """读取 key 字符串指定的布尔开关，缺省沿用 default 布尔值，返回 bool，不认识的值抛 ValueError。"""
+    value = os.getenv(key, "1" if default else "0")
+    if value not in {"0", "1"}:
+        raise ValueError(f"{key} 仅允许 0 或 1")
+    return value == "1"
+
+
+def secure_cookie() -> bool:
+    """无参数，返回 Cookie 是否强制 HTTPS 的 bool，非法配置或生产环境降级抛 ValueError。"""
+    enabled = flag("ATLAS_SECURE_COOKIE", True)
+    if not enabled and os.getenv("ATLAS_ENV") == "production":
+        raise ValueError("生产环境必须启用 Secure Cookie")
+    return enabled
+
+
+def endpoint(value: str, allow_http: bool) -> str:
+    """校验服务地址字符串和允许明文的布尔标志，返回规范根地址 str，地址错误抛脱敏 ValueError。"""
+    try:
+        parts = urlsplit(value)
+        # 主机、端口和协议必须能被网络库一致解析，拒绝用户信息、附带路径和歧义分隔符。
+        if (parts.hostname and parts.port != 0 and parts.username is None
+                and parts.scheme in ({"http", "https"} if allow_http else {"https"})
+                and parts.path in {"", "/"} and not re.search(r"[\\?#\s\x00-\x1f\x7f]", value)
+                and "*" not in parts.netloc and not parts.netloc.endswith(":")):
+            return value.rstrip("/")
+    except (ValueError, TypeError, AttributeError, UnicodeError):
+        pass
+    raise ValueError("服务地址或来源配置无效，请检查协议、主机和端口")
+
+
+def trusted_origins() -> set[str]:
+    """无参数，返回配置的浏览器来源字符串集合，非空配置出现空项或无效地址时抛 ValueError。"""
+    raw = os.getenv("ATLAS_ORIGINS", "").strip()
+    return {endpoint(item.strip(), not secure_cookie()) for item in raw.split(",")} if raw else set()
+
+
+def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """从 JSON 字段对列表构造字典并检查重名，返回 dict，字段冲突抛 ValueError。"""
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("服务配置中的字段重复")
+    return result
+
+
+def configuration(key: str, default: str) -> Any:
+    """读取配置键与默认 JSON 字符串，返回解析后的对象，错误时抛不含原文的 ValueError。"""
+    try:
+        return json.loads(os.getenv(key, default), object_pairs_hook=unique_object)
+    except (ValueError, RecursionError):
+        raise ValueError(f"{key} 不是有效的唯一字段 JSON") from None
+
+
+def validate_identity(name: str, shop: str, token: str, seen: set[str]) -> None:
+    """校验名称、店铺、令牌三个字符串，并更新已用令牌集合。无返回，格式非法或重复抛 ValueError。"""
+    if (not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", name)
+            or not isinstance(shop, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", shop)
+            or not isinstance(token, str) or not re.fullmatch(r"[!-~]{32,512}", token)
+            or token in seen):
+        raise ValueError("服务名称、店铺或令牌无效，令牌不得复用")
+    seen.add(token)
+
+
+def services() -> list[dict[str, str]]:
+    """无参数，返回经验证的入站服务字典列表，配置错误或令牌重复抛 ValueError。"""
+    entries = configuration("ATLAS_SERVICES_JSON", "[]")
+    if not isinstance(entries, list):
+        raise ValueError("ATLAS_SERVICES_JSON 必须是列表")
+    seen: set[str] = set()
+    for entry in entries:
+        if not isinstance(entry, dict) or set(entry) != {"name", "shop_id", "token"}:
+            raise ValueError("入站服务字段不完整或存在未知字段")
+        # 同一身份可以同时持有两枚不同的令牌，保证轮换时无需中断服务。
+        validate_identity(entry["name"], entry["shop_id"], entry["token"], seen)
+    return entries
+
+
+def peer_config(service: str, shop: str, cfg: dict, seen: set[str]) -> tuple[str, str]:
+    """按服务名 str、店铺 str、配置字典和令牌集合校验目标，返回地址及令牌二元组，配置错误抛 ValueError。"""
+    if not isinstance(cfg, dict) or set(cfg) != {"url", "token"}:
+        raise ValueError("出站目标必须配置地址与独立令牌")
+    validate_identity(service, shop, cfg["token"], seen)
+    return endpoint(cfg["url"], flag("ATLAS_ALLOW_HTTP_PEERS", not secure_cookie())), cfg["token"]
+
+
+def validate_config() -> None:
+    """无参数，在建表及启动任务前核查运行配置和双向服务凭证，无返回，配置不一致抛 ValueError。"""
+    mode = os.getenv("ATLAS_ENV", "development")
+    if mode not in {"production", "development", "test"}:
+        raise ValueError("ATLAS_ENV 应为 production、development 或 test")
+    if mode == "production" and (not os.getenv("DATABASE_URL") or engine.dialect.name != "postgresql"):
+        raise ValueError("生产环境必须显式配置 PostgreSQL 数据库")
+    secure_cookie()
+    flag("ATLAS_ALLOW_HTTP_PEERS", False)
+    flag("ATLAS_BOOTSTRAP_SCHEMA", True)
+    trusted_origins()
+    seen = {entry["token"] for entry in services()}
+    targets = configuration("ATLAS_PEERS_JSON", "{}")
+    if not isinstance(targets, dict):
+        raise ValueError("ATLAS_PEERS_JSON 必须按服务和店铺配置")
+    for name, shops in targets.items():
+        if not isinstance(shops, dict) or not shops:
+            raise ValueError("出站服务没有配置店铺")
+        for shop, cfg in shops.items():
+            peer_config(name, shop, cfg, seen)
+
+
 def resolve_actor(request: Request, session: Session) -> Actor:
-    """根据 Request 和数据库 Session 核实调用方，返回 Actor，身份无效或禁用时抛 HTTPException。"""
-    auth = request.headers.get("authorization", "")
-    if auth:
+    """根据 Request 和数据库 Session 核实调用方，返回 Actor，身份无效、越权或配置错误时抛 HTTPException。"""
+    authorizations = request.headers.getlist("authorization")
+    if authorizations:
         # 明确提供了错误服务身份时不得退回浏览器账号，避免意外提权。
-        scheme, _, token = auth.partition(" ")
-        if scheme.lower() == "bearer" and len(token) >= 32:
-            for item in json.loads(os.getenv("ATLAS_SERVICES_JSON") or "[]"):
+        scheme, _, token = authorizations[0].partition(" ")
+        if len(authorizations) == 1 and scheme.lower() == "bearer" and 32 <= len(token) <= 512:
+            try:
+                identities = services()
+            except ValueError:
+                raise HTTPException(503, "服务认证配置不可用") from None
+            for item in identities:
                 if secrets.compare_digest(item["token"].encode(), token.encode()):
+                    if not service_allowed(item["name"], PRODUCT, request.method, request.scope["path"]):
+                        raise HTTPException(403, "服务没有此操作权限")
                     return Actor("service:" + item["name"], "service", item["shop_id"], item["name"])
         raise HTTPException(401, "服务凭证无效")
     token = request.cookies.get(COOKIE, "")
@@ -129,7 +295,7 @@ def actor(request: Request) -> Actor:
 def require(*roles: str) -> Callable[..., Actor]:
     """接收允许的角色字符串，返回 FastAPI 身份依赖。调用依赖越权时抛 HTTPException。"""
     def check(me: Actor = Depends(actor)) -> Actor:
-        """检查已验证的 Actor，返回原身份，角色不符抛 403。"""
+        """检查已验证的 Actor 的角色，返回 Actor，越权时抛 HTTPException。"""
         if me.role not in roles and me.role != "admin":
             raise HTTPException(403, "当前角色没有此操作权限")
         return me
@@ -144,13 +310,10 @@ def audit(session: Session, me: Actor, action: str, resource: str, detail: dict 
 def peer(service: str, me: Actor, method: str, path: str, **kwargs: Any) -> httpx.Response:
     """按目标服务名、Actor、方法、路径与 httpx 选项发起请求，返回 Response，配置或连接异常抛 503。"""
     try:
-        cfg = json.loads(os.getenv("ATLAS_PEERS_JSON") or "{}")[service][me.shop_id]
-        root = cfg["url"].rstrip("/")
-        parts = urlsplit(root)
-        token = cfg["token"]
-        if (parts.scheme not in {"http", "https"} or not parts.hostname or parts.username
-                or parts.query or parts.fragment or len(token) < 32 or not path.startswith("/api/")):
-            raise ValueError("服务配置无效")
+        cfg = configuration("ATLAS_PEERS_JSON", "{}")[service][me.shop_id]
+        root, token = peer_config(service, me.shop_id, cfg, set())
+        if not path.startswith("/api/") or any(piece in {".", ".."} for piece in path.split("/")):
+            raise ValueError("服务路径无效")
         # 固定目标和认证头，不向重定向站点或环境代理转交服务令牌。
         headers = httpx.Headers(kwargs.pop("headers", {}))
         headers["Authorization"] = "Bearer " + token
@@ -158,5 +321,5 @@ def peer(service: str, me: Actor, method: str, path: str, **kwargs: Any) -> http
         timeout = kwargs.pop("timeout", 15)
         with httpx.Client(timeout=timeout, trust_env=False, follow_redirects=False) as client:
             return client.request(method, root + path, headers=headers, **kwargs)
-    except (ValueError, KeyError, TypeError, httpx.HTTPError) as error:
-        raise HTTPException(503, f"关联服务 {service} 未配置或暂时无法访问") from error
+    except (ValueError, KeyError, TypeError, httpx.HTTPError, httpx.InvalidURL):
+        raise HTTPException(503, f"关联服务 {service} 未配置或暂时无法访问") from None

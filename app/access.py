@@ -1,11 +1,10 @@
 """管理登录、服务端会话撤销、跨店隔离和授权审计查询。"""
-import os
 import secrets
 import time
 from dataclasses import asdict
 
 from argon2 import PasswordHasher
-from argon2.exceptions import VerificationError
+from argon2.exceptions import InvalidHashError, VerificationError
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field, SecretStr
 from sqlalchemy import BigInteger, Integer, String, delete, select, update
@@ -13,7 +12,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
-from .core import Account, Actor, AuditEvent, Base, COOKIE, LoginSession, actor, audit, db, digest, require
+from .core import Account, Actor, AuditEvent, Base, COOKIE, LoginSession, actor, audit, db, digest, require, secure_cookie
 
 router = APIRouter()
 hasher = PasswordHasher(time_cost=3, memory_cost=32768, parallelism=1)
@@ -60,14 +59,26 @@ def login(body: Login, request: Request, response: Response, session: Session = 
     key = digest(f"user:{ip}:{username}")
     check_rate(session, key, now, 12)
     session.commit()
-    user = session.scalar(select(Account).where(Account.username == username))
+    # 只保留凭据快照，释放读事务后再执行高开销校验，避免占用连接和阻塞重置操作。
+    snapshot = session.execute(select(Account.id, Account.password_hash, Account.enabled).where(
+        Account.username == username)).one_or_none()
+    session.rollback()
     # 对不存在的账号也执行等价的验证工作，不通过响应提示泄露注册状态。
     try:
-        hasher.verify(user.password_hash if user else DUMMY, body.password.get_secret_value())
-    except VerificationError:
+        hasher.verify(snapshot.password_hash if snapshot else DUMMY, body.password.get_secret_value())
+    except (InvalidHashError, VerificationError):
         raise HTTPException(401, "账号或密码错误") from None
-    if not user or not user.enabled:
+    if not snapshot or not snapshot.enabled:
         raise HTTPException(401, "账号或密码错误")
+    # 在发放会话的同一事务复核凭据并锁定该行。条件更新同时兼容无行锁语法的 SQLite。
+    # 重置先完成会导致条件失配，重置在后则会等待本次提交并撤销刚生成的会话。
+    user = session.scalar(update(Account).where(
+        Account.id == snapshot.id, Account.username == username, Account.enabled.is_(True),
+        Account.password_hash == snapshot.password_hash,
+    ).values(enabled=True).returning(Account).execution_options(populate_existing=True))
+    if user is None:
+        raise HTTPException(401, "账号或密码错误")
+    now = int(time.time())
     token = secrets.token_urlsafe(40)
     session.execute(delete(LoginRate).where(LoginRate.key == key))
     session.execute(delete(LoginSession).where(LoginSession.expires <= now))
@@ -78,7 +89,7 @@ def login(body: Login, request: Request, response: Response, session: Session = 
     audit(session, me, "login", user.id)
     session.commit()
     response.set_cookie(COOKIE, token, max_age=TTL, httponly=True, samesite="strict",
-                        secure=os.getenv("ATLAS_SECURE_COOKIE", "1") == "1", path="/")
+                        secure=secure_cookie(), path="/")
     return asdict(me)
 
 
@@ -89,7 +100,7 @@ def logout(request: Request, response: Response, session: Session = Depends(db))
     if token:
         session.execute(delete(LoginSession).where(LoginSession.digest == digest(token)))
         session.commit()
-    response.delete_cookie(COOKIE, path="/")
+    response.delete_cookie(COOKIE, path="/", secure=secure_cookie(), httponly=True, samesite="strict")
     return {"ok": True}
 
 

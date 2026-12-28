@@ -13,7 +13,25 @@ from sqlalchemy.orm import Session
 
 _tmp = tempfile.TemporaryDirectory(prefix="atlas-tests-")
 _root = Path(_tmp.name)
+# 在应用模块导入前隔离检查点数据库、供应商、代理及追踪凭据，避免启动钩子连接开发者的真实服务。
+_prefixes = (
+    "ATLAS_", "ADVISOR_", "STUDIO_", "ASSET_", "CLIPS_", "COACH_", "SAFETY_", "HARNESS_",
+    "OPENAI_", "ANTHROPIC_", "ARK_", "DASHSCOPE_", "DEEPSEEK_", "GROQ_", "OLLAMA_", "AZURE_OPENAI_",
+    "LANGCHAIN_", "LANGSMITH_", "LANGGRAPH_", "HF_", "HUGGINGFACE_", "OTEL_", "TEI_", "VOICE_",
+)
+# 真实推理测试必须同时显式启用且仅使用回环地址。其余部署设置全部隔离。
+_live = os.getenv("ATLAS_LLM_LIVE") == "1"
+_host = os.getenv("OLLAMA_HOST", "")
+for key in tuple(os.environ):
+    if key.upper().startswith(_prefixes) or key.upper() in {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"}:
+        os.environ.pop(key)
 # 绝不采用开发者已有的 DATABASE_URL，避免清理操作落到现有数据库。
+if _live and _host in {"http://127.0.0.1:11544", "http://127.0.0.1:11434"}:
+    os.environ.update(ATLAS_LLM_LIVE="1", OLLAMA_HOST=_host)
+os.environ["ATLAS_ENV"] = "test"
+os.environ["ATLAS_LLM_MODE"] = "offline"
+os.environ["HF_HUB_OFFLINE"] = "1"
+os.environ["TRANSFORMERS_OFFLINE"] = "1"
 os.environ["ATLAS_DATA_DIR"] = str(_root)
 os.environ["DATABASE_URL"] = f"sqlite:///{_root}/isolated.db"
 os.environ["ATLAS_SECURE_COOKIE"] = "0"

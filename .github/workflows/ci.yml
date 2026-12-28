@@ -28,7 +28,7 @@ jobs:
       - name: 安装图形和音视频处理依赖
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ffmpeg fonts-noto-cjk
+          sudo apt-get install -y --no-install-recommends libseccomp2 ffmpeg fonts-noto-cjk
       - name: 安装依赖并运行隔离测试
         run: |
           python -m pip install -r requirements-dev.txt
@@ -81,6 +81,7 @@ jobs:
           # 只清理当前托管运行器里本次新建的隔离卷。
           trap 'docker compose down --volumes --remove-orphans' EXIT
           docker compose up --build --wait --wait-timeout 180
+          docker compose exec -T app python -m app.schema_check
           docker compose exec -T db psql -X -U postgres -d atlas -Atqc \
             "SELECT rolname FROM pg_roles WHERE rolname='atlas_app' AND NOT rolsuper AND NOT rolcreatedb AND NOT rolcreaterole" | grep -qx atlas_app
           docker compose exec -T -e ATLAS_PASSWORD app python -m app.bootstrap \
