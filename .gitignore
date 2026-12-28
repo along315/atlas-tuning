@@ -1,0 +1,49 @@
+# 本机密钥、数据库和用户上传文件
+.env
+.env.*
+*.env
+*.env.*
+!.env.example
+secrets/
+*.key
+*.pem
+*.p12
+*.pfx
+*.sqlite
+*.sqlite3
+*.sqlite*-wal
+*.sqlite*-shm
+*.db
+*.db-*
+*.dump
+*.log
+/data/
+/backups/
+/runtime/
+/uploads/
+.atlas/
+# Python 构建与测试缓存
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+htmlcov/
+build/
+# 前端依赖与自动化测试输出
+node_modules/
+dist/
+*.tsbuildinfo
+coverage/
+test-results/
+playwright-report/
+# 编辑器与系统临时文件
+.DS_Store
+.idea/
+.vscode/
+*.swp

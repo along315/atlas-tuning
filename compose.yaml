@@ -1,0 +1,94 @@
+# 每个仓库由 Compose 项目名隔离网络和卷。不要在不同仓库复用同一个项目名。
+x-logging: &limited-logs
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+services:
+  db:
+    image: pgvector/pgvector:pg17
+    restart: unless-stopped
+    stop_grace_period: 60s
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      POSTGRES_DB: atlas
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请为当前仓库设置独立的数据库管理员口令}
+      ATLAS_DB_PASSWORD: ${ATLAS_DB_PASSWORD:?请设置仅含十六进制字符的业务数据库口令}
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256"
+    configs:
+      - source: init-database
+        target: /docker-entrypoint-initdb.d/01-atlas.sql
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks: [storage]
+    healthcheck:
+      # 初次建库期间的临时实例仅使用本地套接字。走 TCP 验证正式实例、业务角色及扩展。
+      test:
+        - CMD-SHELL
+        - >-
+          PGPASSWORD="$${ATLAS_DB_PASSWORD}" psql -X -h 127.0.0.1 -U atlas_app -d atlas
+          -Atqc "SELECT 1 FROM pg_extension WHERE extname='vector'" | grep -qx 1
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    logging: *limited-logs
+
+  app:
+    build:
+      context: .
+      target: runtime
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    init: true
+    stop_grace_period: 45s
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=512m,mode=1777
+    volumes:
+      - app_data:/data
+    ports:
+      - "127.0.0.1:${ATLAS_PORT:-8621}:8000"
+    networks: [storage, outbound]
+    env_file:
+      - path: ${ATLAS_RUNTIME_ENV_FILE:-./runtime.env}
+        required: false
+    environment:
+      DATABASE_URL: "postgresql+psycopg://atlas_app:${ATLAS_DB_PASSWORD:?请配置业务数据库口令}@db:5432/atlas"
+      ATLAS_DATA_DIR: /data
+      ATLAS_SECURE_COOKIE: "${ATLAS_SECURE_COOKIE:-1}"
+      ATLAS_ORIGINS: "${ATLAS_ORIGINS:-}"
+      ATLAS_BOOTSTRAP_SCHEMA: "${ATLAS_BOOTSTRAP_SCHEMA:-1}"
+      ATLAS_PEERS_JSON: "${ATLAS_PEERS_JSON:-{}}"
+      ATLAS_SERVICES_JSON: "${ATLAS_SERVICES_JSON:-[]}"
+    logging: *limited-logs
+
+configs:
+  init-database:
+    # 仅在新卷首次初始化时执行。通过 psql 的变量引用处理口令，避免写入固定凭据。
+    content: |
+      \getenv app_password ATLAS_DB_PASSWORD
+      CREATE EXTENSION IF NOT EXISTS vector;
+      REVOKE ALL ON DATABASE atlas FROM PUBLIC;
+      REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+      CREATE ROLE atlas_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION PASSWORD :'app_password';
+      GRANT CONNECT ON DATABASE atlas TO atlas_app;
+      GRANT USAGE, CREATE ON SCHEMA public TO atlas_app;
+
+networks:
+  storage:
+    internal: true
+  outbound: {}
+
+volumes:
+  postgres_data: {}
+  app_data: {}
