@@ -811,7 +811,7 @@
     "/api/preview": {
       "post": {
         "summary": "Preview",
-        "description": "按 body 问题及事实、session 和 me 生成风格回复字典，越权、内容不安全或模型损坏抛 HTTPException。",
+        "description": "以问题事实、会话、消费身份和请求中的启动状态生成回复字典，越权、内容不安全或模型损坏抛 HTTPException。",
         "operationId": "preview_api_preview_post",
         "requestBody": {
           "content": {
@@ -893,7 +893,7 @@
     "/api/v1/chat/completions": {
       "post": {
         "summary": "Gateway",
-        "description": "将 body 网关消息、session 和 me 转为 P06 已审事实的兼容回复字典，不符合结构的内容抛 HTTPException。",
+        "description": "按网关消息、会话、服务身份和请求生成 P06 已审事实的兼容回复字典，结构错误抛 HTTPException。",
         "operationId": "gateway_api_v1_chat_completions_post",
         "requestBody": {
           "content": {

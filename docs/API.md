@@ -25,7 +25,7 @@
 | POST | `/api/deployments` | 按 body 切换命令、session 和 me 发布模型，返回版本字典，门禁或版本冲突抛 HTTPException |
 | POST | `/api/deployments/rollback` | 按 body 修订号、session 和 me 重新校验上一版本并回退，返回版本字典，无可用目标抛 HTTPException |
 | GET | `/api/deployment` | 用 session 会话和 me 身份查询当前可加载的发布字典，产物损坏抛 HTTPException |
-| POST | `/api/preview` | 按 body 问题及事实、session 和 me 生成风格回复字典，越权、内容不安全或模型损坏抛 HTTPException |
+| POST | `/api/preview` | 以问题事实、会话、消费身份和请求中的启动状态生成回复字典，越权、内容不安全或模型损坏抛 HTTPException |
 | POST | `/api/compare` | 用 body 对照请求、session 和 me 返回同一事实的三版输出字典，非法输入或依赖缺失抛 HTTPException |
-| POST | `/api/v1/chat/completions` | 将 body 网关消息、session 和 me 转为 P06 已审事实的兼容回复字典，不符合结构的内容抛 HTTPException |
+| POST | `/api/v1/chat/completions` | 按网关消息、会话、服务身份和请求生成 P06 已审事实的兼容回复字典，结构错误抛 HTTPException |
 | POST | `/api/runs/{run_id}/evaluate` | 用 run_id 字符串、session 和 me 向 P03 登记验证案例并返回本地对照字典，服务异常或无验证集抛 HTTPException |

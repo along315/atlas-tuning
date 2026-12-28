@@ -315,3 +315,14 @@ def test_production_blocks_historical_synthetic_model(
     assert client.post("/api/v1/chat/completions", headers=headers, json=gateway).status_code == 200
     assert session.scalar(select(func.count()).select_from(Run)) == 2
     assert session.scalar(select(func.count()).select_from(Deployment)) == 3
+
+
+def test_preview_attests_validated_startup_only(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    """使用客户端和环境替身检查预览声明依赖已验证的启动状态，返回空，错误放行抛 AssertionError。"""
+    sample = {"question": "怎么签收", "fact": "现场签收。", "channel": "text"}
+    answer = client.post("/api/preview", json=sample).raise_for_status().json()
+    assert answer["environment"] == "test" and answer["deployed"] and answer["run_id"] == "base"
+    # 启动后即使将环境变量改为生产，也不能把原先的 SQLite 测试实例变成可信生产服务。
+    monkeypatch.setenv("ATLAS_ENV", "production")
+    changed = client.post("/api/preview", json=sample).raise_for_status().json()
+    assert changed["environment"] == "unverified"

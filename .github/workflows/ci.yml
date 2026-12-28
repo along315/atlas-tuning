@@ -25,10 +25,6 @@ jobs:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: requirements*.txt
-      - name: 安装图形和音视频处理依赖
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libseccomp2 ffmpeg fonts-noto-cjk
       - name: 安装依赖并运行隔离测试
         run: |
           python -m pip install -r requirements-dev.txt

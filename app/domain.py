@@ -3,9 +3,10 @@
 import json
 import os
 import time
-from typing import Annotated, Literal
+from contextlib import asynccontextmanager
+from typing import Annotated, AsyncIterator, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -16,7 +17,7 @@ from .alignment_store import (
     Deployment, Evaluation, Run, Snapshot, Study, current, dataset_info, deployment_info,
     load_model, owned, run_info, uid, version_name,
 )
-from .core import Actor, actor, audit, db, require
+from .core import Actor, actor, audit, db, flag, require
 from .corpus import safe_text
 from .integrations import compare_remote, submit_case
 from .provenance import check_source, demo_enabled, product_id
@@ -29,6 +30,21 @@ Reviewer = Annotated[Actor, Depends(require("reviewer"))]
 Consumer = Annotated[Actor, Depends(require("service", "operator", "reviewer"))]
 Service = Annotated[Actor, Depends(require("service"))]
 Key = Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9_-]+$")]
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    """在主应用通过数据库、身份和传输配置校验后冻结 FastAPI 的部署声明，返回异步上下文，配置无效抛 ValueError。"""
+    # 主入口先执行 validate_config，正式实例必须实际使用 PostgreSQL 和安全 Cookie。
+    # 开启明文联调例外的实例不可向消费方声称其生产链路已验证。
+    environment = os.getenv("ATLAS_ENV", "development")
+    if environment == "production" and flag("ATLAS_ALLOW_HTTP_PEERS", False):
+        environment = "unverified"
+    app.state.tuning_environment = environment
+    try:
+        yield
+    finally:
+        app.state.tuning_environment = "unverified"
 
 
 def scope(request: Request, session: DB, me: Annotated[Actor, Depends(actor)]) -> None:
@@ -351,8 +367,8 @@ def deployment(session: DB, me: Consumer) -> dict:
 
 
 @router.post("/preview")
-def preview(body: Preview, session: DB, me: Consumer) -> dict:
-    """按 body 问题及事实、session 和 me 生成风格回复字典，越权、内容不安全或模型损坏抛 HTTPException。"""
+def preview(body: Preview, session: DB, me: Consumer, request: Request) -> dict:
+    """以问题事实、会话、消费身份和请求中的启动状态生成回复字典，越权、内容不安全或模型损坏抛 HTTPException。"""
     if me.role == "service" and body.run_id is not None:
         raise HTTPException(403, "在线服务只能加载已发布版本")
     active = current(session, me.shop_id)
@@ -370,7 +386,10 @@ def preview(body: Preview, session: DB, me: Consumer) -> dict:
         raise HTTPException(422, "内容未通过安全校验，请仅提供获准的无价事实") from exc
     audit(session, me, "tuning.infer", key, {"channel": body.channel, "revision": active["revision"]})
     session.commit()
-    return {"answer": answer, "model": model, "run_id": key, "revision": active["revision"],
+    environment = getattr(request.app.state, "tuning_environment", "unverified")
+    if environment != os.getenv("ATLAS_ENV", "development"):
+        environment = "unverified"
+    return {"answer": answer, "model": model, "run_id": key, "revision": active["revision"], "environment": environment,
             "channel": body.channel, "deployed": key == active["run_id"]}
 
 
@@ -382,8 +401,8 @@ def compare(body: Contrast, session: DB, me: Consumer) -> dict:
 
 
 @router.post("/v1/chat/completions")
-def gateway(body: Gateway, session: DB, me: Service) -> dict:
-    """将 body 网关消息、session 和 me 转为 P06 已审事实的兼容回复字典，不符合结构的内容抛 HTTPException。"""
+def gateway(body: Gateway, session: DB, me: Service, request: Request) -> dict:
+    """按网关消息、会话、服务身份和请求生成 P06 已审事实的兼容回复字典，结构错误抛 HTTPException。"""
     if body.messages[-1].role != "user" or (len(body.messages) == 2 and body.messages[0].role != "system"):
         raise HTTPException(422, "期望一条结构化事实消息和可选系统说明")
     try:
@@ -396,7 +415,7 @@ def gateway(body: Gateway, session: DB, me: Service) -> dict:
         command = Preview(question=payload["问题"], fact=" ".join(facts), channel="voice" if voice else "text")
     except (KeyError, ValueError, TypeError, RecursionError) as exc:
         raise HTTPException(422, "仅接受 P06 的结构化问题与已审事实") from exc
-    result = preview(command, session, me)
+    result = preview(command, session, me, request)
     answer = result["answer"]
     if len(answer) > (body.max_completion_tokens or body.max_tokens or 4096):
         raise HTTPException(422, "回复预算不足，拒绝截断已审事实")
